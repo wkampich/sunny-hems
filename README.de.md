@@ -16,6 +16,10 @@
 
 Das System verfügt über eine atomare SQLite-Persistenzschicht, einen nativen FastCGI-Steuerungsendpunkt für Echtzeit-Web-Overrides und ein responsives Single-Page-Frontend-Dashboard, erstellt mit Chart.js.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="Sunny HEMS Dashboard">
+</p>
+
 ---
 
 ## Hauptfunktionen

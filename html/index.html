@@ -564,10 +564,10 @@
                     dispEl.textContent = 'Auto (0 W)';
                     dispEl.style.color = '#94a3b8';
                 } else if (outW < 0) {
-                    dispEl.textContent = `Charging ${Math.abs(outW)} W`;
+                    dispEl.textContent = `Charge ${Math.abs(outW)} W`;
                     dispEl.style.color = '#38bdf8';
                 } else if (outW > 0) {
-                    dispEl.textContent = `Discharging ${outW} W`;
+                    dispEl.textContent = `Discharge ${outW} W`;
                     dispEl.style.color = '#22c55e';
                 } else {
                     dispEl.textContent = 'Hold SoC (0 W)';

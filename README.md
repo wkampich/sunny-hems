@@ -16,6 +16,10 @@
 
 The system features an atomic SQLite persistence layer, a native FastCGI control endpoint for real-time web overrides, and a responsive single-page frontend dashboard built with Chart.js.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="Sunny HEMS Dashboard">
+</p>
+
 ---
 
 ## Key Features
