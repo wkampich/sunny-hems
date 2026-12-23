@@ -1,0 +1,29 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config \
+            libsqlite3-dev libjansson-dev libcurl4-openssl-dev \
+            libyaml-dev libmodbus-dev
+
+      - name: Build daemon and CGI binary
+        run: make clean && make -j"$(nproc)"
+
+      - name: Verify binaries exist
+        run: |
+          test -x ./sunny
+          test -x ./hems_control.cgi
+          ./sunny 2>&1 || true  # expect usage message, exit non-zero is fine

@@ -1,0 +1,39 @@
+// Placeholder — this file is regenerated every minute by the Sunny HEMS daemon.
+// The daemon writes to energy_data.js.tmp and atomically renames it over this file.
+
+window.generatedAtTime = '--:--:--';
+window.currentMode = 'automatic';
+window.overridePending = false;
+window.overridePendingMode = '';
+window.overrideExpiresEpoch = 0;
+window.pvPowerStatus = '-- W';
+window.batteryStateStatus = '--%';
+window.consumptionStatus = '-- ct';
+window.gridInteractionStatus = '-- W';
+window.averageEnergyRateValue = 0;
+window.currentDayStartIndex = 0;
+window.activeStorCtlMod = 0;
+window.activeOutWRte = 0;
+window.activeRvrtTms = 0;
+window.savedReserveWh = 0;
+window.houseLoadW = 0;
+window.labels = [];
+window.labels24h = [];
+window.batterySoC = [];
+window.pvPower = [];
+window.loadConsumption = [];
+window.gridPower = [];
+window.energyRate = [];
+window.pvEstimated = [];
+window.pvProduced = [];
+window.sunGrad = [];
+window.gridTo = [];
+window.gridFrom = [];
+window.akkuCharge = [];
+window.akkuDischarge = [];
+window.ringStartDate = '';
+window.ringEndDate = '';
+window.ringLabels48h = [];
+window.ringRates48h = [];
+window.ringPvForecast48h = [];
+window.ringDispatchW48h = [];

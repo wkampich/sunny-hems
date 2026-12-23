@@ -1,0 +1,704 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sunny HEMS — Energy Management & Control</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+    <style>
+        :root {
+            --bg-primary: #0f172a;
+            --bg-card: #1e293b;
+            --bg-card-hover: #263449;
+            --border-color: #334155;
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --accent-pv: #facc15;
+            --accent-bat: #22c55e;
+            --accent-grid-imp: #f43f5e;
+            --accent-grid-exp: #38bdf8;
+            --accent-rate: #a855f7;
+            --accent-ctrl: #3b82f6;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background-color: var(--bg-primary);
+            color: var(--text-primary);
+            margin: 0;
+            padding: 20px;
+            max-width: 1400px;
+            margin-inline: auto;
+        }
+
+        /* --- Header & Badges --- */
+        .top-header {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid var(--border-color);
+            padding-bottom: 14px;
+            margin-bottom: 20px;
+            gap: 12px;
+        }
+
+        .brand-title {
+            font-size: 1.35rem;
+            font-weight: 700;
+            margin: 0;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .badge {
+            font-size: 0.78rem;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }
+
+        .badge-auto {
+            background: rgba(34, 197, 94, 0.18);
+            color: #4ade80;
+            border: 1px solid #22c55e;
+        }
+
+        .badge-dryrun {
+            background: rgba(250, 204, 21, 0.18);
+            color: #fde047;
+            border: 1px solid #facc15;
+        }
+
+        .badge-override {
+            background: rgba(244, 63, 94, 0.2);
+            color: #fb7185;
+            border: 1px solid #f43f5e;
+        }
+
+        /* --- KPI Status Cards --- */
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+            gap: 14px;
+            margin-bottom: 22px;
+        }
+
+        .kpi-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 14px 16px;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.25);
+        }
+
+        .kpi-label {
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }
+
+        .kpi-value {
+            font-size: 1.5rem;
+            font-weight: 700;
+            margin: 6px 0 4px 0;
+        }
+
+        .kpi-sub {
+            font-size: 0.78rem;
+            color: var(--text-secondary);
+        }
+
+        /* --- Remote Control Bar --- */
+        .control-panel {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 16px 20px;
+            margin-bottom: 22px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+        }
+
+        .control-group {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .btn-ctrl {
+            background: #0f172a;
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 8px 14px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.15s ease;
+        }
+
+        .btn-ctrl:hover {
+            background: var(--bg-card-hover);
+            border-color: #64748b;
+        }
+
+        .btn-ctrl.active {
+            background: var(--accent-ctrl);
+            border-color: #60a5fa;
+            color: #ffffff;
+        }
+
+        .ctrl-input {
+            background: #0f172a;
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 7px 10px;
+            width: 90px;
+            font-size: 0.85rem;
+        }
+
+        /* --- Charts Grid --- */
+        .dashboard-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 18px;
+            margin-bottom: 30px;
+        }
+
+        @media (min-width: 900px) {
+            .dashboard-grid {
+                grid-template-columns: 1fr 1fr;
+            }
+
+            .span-full {
+                grid-column: 1 / -1;
+            }
+        }
+
+        .chart-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 16px;
+            height: 280px;
+            position: relative;
+        }
+
+        .chart-card-tall {
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 16px;
+            height: 310px;
+            position: relative;
+        }
+
+        .chart-title {
+            font-size: 0.95rem;
+            font-weight: 600;
+            color: var(--text-secondary);
+            margin: 0 0 10px 0;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+    </style>
+</head>
+
+<body>
+
+    <header class="top-header">
+        <div class="brand-title">
+            <span>⚡ Sunny HEMS</span>
+            <span id="mode-badge" class="badge badge-auto">MPC Auto</span>
+            <span id="dryrun-badge" class="badge badge-dryrun" style="display:none;">Dry-Run (control: no)</span>
+        </div>
+        <div style="font-size:0.85rem; color: var(--text-secondary);">
+            Last Update: <strong id="last-updated" style="color:var(--text-primary);">...</strong>
+        </div>
+    </header>
+
+    <!-- 6-Card Telemetry & MPC Status Strip -->
+    <section class="kpi-grid">
+        <div class="kpi-card">
+            <span class="kpi-label">PV Generation</span>
+            <span class="kpi-value" id="status-pv" style="color:var(--accent-pv);">...</span>
+            <span class="kpi-sub" id="sub-pv">24h Self-Suff: --%</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">Battery SoC</span>
+            <span class="kpi-value" id="status-battery" style="color:var(--accent-bat);">...</span>
+            <span class="kpi-sub" id="sub-battery">Saved Reserve: -- Wh</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">Live Grid Power (W)</span>
+            <span class="kpi-value" id="status-grid" style="color:var(--accent-grid-exp);">...</span>
+            <span class="kpi-sub" id="sub-load">House Load: -- W</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">Current Spot Price</span>
+            <span class="kpi-value" id="status-consumption" style="color:var(--accent-rate);">...</span>
+            <span class="kpi-sub" id="sub-median">Window Median: -- ct</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">Inverter Dispatch</span>
+            <span class="kpi-value" id="status-dispatch">...</span>
+            <span class="kpi-sub" id="sub-rvrt">StorCtl_Mod: 0</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">DHW Heat Pump</span>
+            <span class="kpi-value" id="status-dhw">-- °C</span>
+            <span class="kpi-sub" id="sub-dhw-target">Target: -- °C</span>
+        </div>
+    </section>
+
+    <!-- Remote Control Override Bar -->
+    <section class="control-panel">
+        <div>
+            <div style="font-weight:600; font-size:0.95rem;">Manual Override & Remote Dispatch</div>
+            <div style="font-size:0.8rem; color:var(--text-secondary);" id="override-status-text">
+                Select a mode to override the MPC optimizer for a specified duration.
+            </div>
+        </div>
+        <div class="control-group">
+            <button class="btn-ctrl active" id="btn-mode-auto" onclick="sendOverride('auto')">🤖 Auto (MPC)</button>
+            <button class="btn-ctrl" id="btn-mode-hold" onclick="sendOverride('hold_soc')">🔒 Hold SoC (0 W)</button>
+            <button class="btn-ctrl" id="btn-mode-charge" onclick="sendOverride('force_charge')">⚡ Force Charge</button>
+            <button class="btn-ctrl" id="btn-mode-discharge" onclick="sendOverride('force_discharge')">🔋 Force
+                Discharge</button>
+            <label style="font-size:0.8rem; color:var(--text-secondary);">Power (W):
+                <input type="number" id="ctrl-power-w" class="ctrl-input" value="2500" step="250" min="250" max="10000">
+            </label>
+            <label style="font-size:0.8rem; color:var(--text-secondary);">Duration (m):
+                <input type="number" id="ctrl-dur-m" class="ctrl-input" value="60" step="15" min="15" max="720"
+                    style="width:70px;">
+            </label>
+        </div>
+    </section>
+
+    <!-- Charts Grid -->
+    <main class="dashboard-grid">
+        <div class="chart-card">
+            <div class="chart-title">
+                <span>Real-Time PV & Battery SoC (60m)</span>
+                <span style="font-size:0.75rem;">W / %</span>
+            </div>
+            <canvas id="powerFlowChart"></canvas>
+        </div>
+        <div class="chart-card">
+            <div class="chart-title">
+                <span>Real-Time Grid Exchange (60m)</span>
+                <span style="font-size:0.75rem;">+Export / -Import (W)</span>
+            </div>
+            <canvas id="gridChart"></canvas>
+        </div>
+
+        <!-- 48-Hour MPC Predictive Horizon Chart -->
+        <div class="chart-card-tall span-full">
+            <div class="chart-title" style="margin-bottom: 4px;">
+                <span>48-Hour MPC Look-Ahead Schedule (Spot Price, PV Forecast & Planned Dispatch)</span>
+                <span style="font-size:0.75rem;">Rolling 48h Ring Buffer</span>
+            </div>
+            <!-- SUB-HEADING FOR DATES -->
+            <div id="mpc-dates"
+                style="font-size: 0.82rem; color: var(--text-secondary); margin-bottom: 12px; font-weight: 500;">
+                Loading horizon dates...
+            </div>
+            <canvas id="mpcHorizonChart"></canvas>
+        </div>
+
+        <div class="chart-card span-full">
+            <div class="chart-title">
+                <span>24h History — PV Produced vs. Solcast Estimate & Radiation</span>
+                <span style="font-size:0.75rem;">Wh / W/m²</span>
+            </div>
+            <canvas id="dailySummaryChartA"></canvas>
+        </div>
+
+        <div class="chart-card span-full">
+            <div class="chart-title">
+                <span>24h History — Grid Import/Export & Battery Charge/Discharge</span>
+                <span style="font-size:0.75rem;">Wh</span>
+            </div>
+            <canvas id="dailySummaryChartB"></canvas>
+        </div>
+
+        <div class="chart-card span-full" style="height:230px;">
+            <div class="chart-title">
+                <span>24h History — Spot Market Price & Window Median</span>
+                <span style="font-size:0.75rem;">ct/kWh</span>
+            </div>
+            <canvas id="dailySummaryChartC"></canvas>
+        </div>
+    </main>
+
+    <!-- Load exported telemetry data -->
+    <script src="data/energy_data.js"></script>
+    <script>
+        /* Safe fallbacks reading from window scope without duplicate const declarations */
+        const opMode = window.currentMode || 'automatic';
+        const gPower = window.gridPower || Array(60).fill(0);
+        const pPower = window.pvPower || Array(60).fill(0);
+        const bSoC = window.batterySoC || Array(60).fill(0);
+        const lbls = window.labels || Array(60).fill('');
+        const lbls24 = window.labels24h || Array(24).fill('');
+        const eRate = window.energyRate || Array(24).fill(0);
+        const avgRateVal = window.averageEnergyRateValue || 0;
+
+        const rLabels = window.ringLabels48h || lbls24;
+        const rRates = window.ringRates48h || eRate;
+        const rPv = window.ringPvForecast48h || (window.pvEstimated ? window.pvEstimated : []);
+        const rDispatch = window.ringDispatchW48h || Array(rLabels.length).fill(0);
+
+        async function sendOverride(modeVal) {
+            const powerW = parseInt(document.getElementById('ctrl-power-w').value, 10) || 2500;
+            const durMin = parseInt(document.getElementById('ctrl-dur-m').value, 10) || 60;
+            const payload = { mode: modeVal, power_w: powerW, duration_min: durMin };
+
+            document.querySelectorAll('.btn-ctrl').forEach(b => b.classList.remove('active'));
+            if (modeVal === 'auto') document.getElementById('btn-mode-auto').classList.add('active');
+            if (modeVal === 'hold_soc') document.getElementById('btn-mode-hold').classList.add('active');
+            if (modeVal === 'force_charge') document.getElementById('btn-mode-charge').classList.add('active');
+            if (modeVal === 'force_discharge') document.getElementById('btn-mode-discharge').classList.add('active');
+
+            const statusEl = document.getElementById('override-status-text');
+            statusEl.textContent = '⏳ Sending command...';
+            statusEl.style.color = '#94a3b8';
+
+            try {
+                const resp = await fetch('cgi-bin/hems_control.cgi', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await resp.json();
+
+                if (resp.ok && data.status === 200) {
+                    const summary = (modeVal === 'auto' || modeVal === 'hold_soc')
+                        ? `Override '${modeVal}'`
+                        : `Override '${modeVal}' ${powerW} W for ${durMin}m`;
+                    statusEl.textContent = `⏳ ${summary} queued — applies at next minute tick.`;
+                    statusEl.style.color = '#facc15';
+                    try {
+                        sessionStorage.setItem('sunnyPendingOverride', JSON.stringify({
+                            summary,
+                            mode: modeVal,
+                            prevGenTime: window.generatedAtTime || '',
+                            queuedAtMs: Date.now()
+                        }));
+                    } catch (_) { /* ignore storage restrictions */ }
+                } else {
+                    throw new Error(data.message || 'Endpoint returned ' + resp.status);
+                }
+            } catch (err) {
+                statusEl.textContent = `❌ Error: ${err.message}`;
+                statusEl.style.color = '#f43f5e';
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            Chart.defaults.color = '#94a3b8';
+            Chart.defaults.borderColor = '#334155';
+
+            document.getElementById('last-updated').textContent =
+                window.generatedAtTime || new Date().toLocaleTimeString();
+
+            const modeBadge = document.getElementById('mode-badge');
+            const statusEl = document.getElementById('override-status-text');
+
+            if (window.overridePending === true) {
+                const pendLabel = (window.overridePendingMode || 'override').toUpperCase();
+                modeBadge.textContent = 'PENDING: ' + pendLabel;
+                modeBadge.className = 'badge badge-override';
+                if (statusEl) {
+                    statusEl.textContent = `⏳ Override '${window.overridePendingMode || ''}' pending — retrying on next minute tick.`;
+                    statusEl.style.color = '#facc15';
+                }
+            } else if (opMode !== 'automatic') {
+                modeBadge.textContent = 'OVERRIDE: ' + opMode.toUpperCase();
+                modeBadge.className = 'badge badge-override';
+
+                // Update active button state based on current mode
+                document.querySelectorAll('.btn-ctrl').forEach(b => b.classList.remove('active'));
+                if (opMode === 'hold_soc') document.getElementById('btn-mode-hold').classList.add('active');
+                if (opMode === 'force_charge') document.getElementById('btn-mode-charge').classList.add('active');
+                if (opMode === 'force_discharge') document.getElementById('btn-mode-discharge').classList.add('active');
+
+                if (statusEl && window.overrideExpiresEpoch > 0) {
+                    const expStr = new Date(window.overrideExpiresEpoch * 1000)
+                        .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                    statusEl.textContent = `✅ Active override '${opMode}' enforced until ${expStr}.`;
+                    statusEl.style.color = '#4ade80';
+                }
+            }
+
+            /* Persist & restore manual override Power/Duration inputs across reloads */
+            const powInput = document.getElementById('ctrl-power-w');
+            const durInput = document.getElementById('ctrl-dur-m');
+            let userIsEditingOverride = false;
+            let deferredRefreshTimer = null;
+
+            function persistOverrideInputs() {
+                try {
+                    localStorage.setItem('sunnyOverrideInputs', JSON.stringify({
+                        powerW: powInput ? powInput.value : '2500',
+                        durMin: durInput ? durInput.value : '60'
+                    }));
+                } catch (_) { /* ignore storage restrictions */ }
+            }
+
+            try {
+                const rawInputs = localStorage.getItem('sunnyOverrideInputs');
+                if (rawInputs) {
+                    const savedInputs = JSON.parse(rawInputs);
+                    if (powInput && savedInputs.powerW !== undefined) {
+                        powInput.value = savedInputs.powerW;
+                    }
+                    if (durInput && savedInputs.durMin !== undefined) {
+                        durInput.value = savedInputs.durMin;
+                    }
+                }
+            } catch (_) { /* ignore storage restrictions */ }
+
+            [powInput, durInput].forEach((el) => {
+                if (!el) return;
+                el.addEventListener('focus', () => { userIsEditingOverride = true; });
+                el.addEventListener('input', persistOverrideInputs);
+                el.addEventListener('change', persistOverrideInputs);
+                el.addEventListener('blur', () => {
+                    userIsEditingOverride = false;
+                    persistOverrideInputs();
+                    if (deferredRefreshTimer !== null) {
+                        clearTimeout(deferredRefreshTimer);
+                        deferredRefreshTimer = setTimeout(() => window.location.reload(), 1500);
+                    }
+                });
+            });
+
+            /* Preserve queued notice if user reloads before the next cron tick exports energy_data.js */
+            try {
+                const rawPending = sessionStorage.getItem('sunnyPendingOverride');
+                if (rawPending) {
+                    const saved = JSON.parse(rawPending);
+                    const sameExport = (window.generatedAtTime || '') === (saved.prevGenTime || '');
+                    const fresh = (Date.now() - (saved.queuedAtMs || 0)) < 90000;
+                    if (sameExport && fresh && !window.overridePending) {
+                        if (statusEl) {
+                            statusEl.textContent = `⏳ ${saved.summary} queued — applies at next minute tick.`;
+                            statusEl.style.color = '#facc15';
+                        }
+                    } else {
+                        sessionStorage.removeItem('sunnyPendingOverride');
+                    }
+                }
+            } catch (_) { /* ignore storage restrictions */ }
+
+            /* Schedule automatic page refresh at :08 past each minute, deferring while editing */
+            (function scheduleMinuteAlignedRefresh() {
+                const now = new Date();
+                const msIntoMinute = now.getSeconds() * 1000 + now.getMilliseconds();
+                let delayMs = 8000 - msIntoMinute;
+                if (delayMs <= 2000) {
+                    delayMs += 60000;
+                }
+                function tryReload() {
+                    const active = document.activeElement;
+                    const editing = userIsEditingOverride || active === powInput || active === durInput;
+                    if (editing) {
+                        deferredRefreshTimer = setTimeout(tryReload, 3000);
+                        return;
+                    }
+                    window.location.reload();
+                }
+                setTimeout(tryReload, delayMs);
+            })();
+
+            /* Populate KPI Cards */
+            document.getElementById('status-pv').textContent = window.pvPowerStatus || '-';
+            document.getElementById('status-battery').textContent = window.batteryStateStatus || '-';
+            document.getElementById('status-consumption').textContent = window.consumptionStatus || '-';
+            document.getElementById('status-grid').textContent = window.gridInteractionStatus || '-';
+            document.getElementById('sub-median').textContent = `Window Median: ${avgRateVal.toFixed(2)} ct`;
+
+            /* Auto-hide DHW card if no data is available */
+            const dhwStatusEl = document.getElementById('status-dhw');
+            if (dhwStatusEl) {
+                const dhwCardEl = dhwStatusEl.closest('.kpi-card');
+                if (dhwCardEl) {
+                    if (dhwStatusEl.textContent.includes('--')) {
+                        dhwCardEl.style.display = 'none';
+                    } else {
+                        dhwCardEl.style.display = 'flex';
+                    }
+                }
+            }
+
+            const mpcDatesEl = document.getElementById('mpc-dates');
+            if (mpcDatesEl && window.ringStartDate && window.ringEndDate) {
+                mpcDatesEl.textContent = `Active Horizon: ${window.ringStartDate} ➔ ${window.ringEndDate}`;
+            }
+
+            if (typeof window.activeOutWRte !== 'undefined') {
+                const dispEl = document.getElementById('status-dispatch');
+                const mod = window.activeStorCtlMod || 0;
+                const outW = window.activeOutWRte;
+                if (mod === 0) {
+                    dispEl.textContent = 'Auto (0 W)';
+                    dispEl.style.color = '#94a3b8';
+                } else if (outW < 0) {
+                    dispEl.textContent = `Charging ${Math.abs(outW)} W`;
+                    dispEl.style.color = '#38bdf8';
+                } else if (outW > 0) {
+                    dispEl.textContent = `Discharging ${outW} W`;
+                    dispEl.style.color = '#22c55e';
+                } else {
+                    dispEl.textContent = 'Hold SoC (0 W)';
+                    dispEl.style.color = '#facc15';
+                }
+                document.getElementById('sub-rvrt').textContent =
+                    `StorCtl_Mod: ${mod} | Revert: ${window.activeRvrtTms || 0}s`;
+            }
+
+            if (typeof window.savedReserveWh !== 'undefined') {
+                document.getElementById('sub-battery').textContent = `Saved Reserve: ${window.savedReserveWh.toFixed(0)} Wh`;
+            }
+            if (typeof window.houseLoadW !== 'undefined') {
+                document.getElementById('sub-load').textContent = `House Load: ${window.houseLoadW.toFixed(0)} W`;
+            }
+
+            /* Compute 24h Self-Sufficiency ratio */
+            if (window.gridFrom && window.pvProduced) {
+                const totImport = window.gridFrom.reduce((a, b) => a + Math.abs(b), 0);
+                const totPv = window.pvProduced.reduce((a, b) => a + Math.max(0, b), 0);
+                if (totImport + totPv > 0) {
+                    const selfSuff = Math.min(100, Math.round((totPv / (totPv + totImport)) * 100));
+                    document.getElementById('sub-pv').textContent = `24h Solar Ratio: ${selfSuff}%`;
+                }
+            }
+
+            /* 1. 60-Min PV + Battery SoC Dual-Axis Chart */
+            new Chart(document.getElementById('powerFlowChart'), {
+                type: 'bar',
+                data: {
+                    labels: lbls,
+                    datasets: [
+                        { label: 'PV Power (W)', data: pPower, backgroundColor: '#facc15', yAxisID: 'y', order: 2 },
+                        { label: 'Battery SoC (%)', data: bSoC, type: 'line', borderColor: '#22c55e', backgroundColor: 'rgba(34, 197, 94, 0.15)', borderWidth: 2, pointRadius: 0, yAxisID: 'y1', order: 1 }
+                    ]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    layout: { padding: { bottom: 25 } },
+                    scales: {
+                        x: { grid: { display: false }, ticks: { maxTicksLimit: 7 } },
+                        y: { beginAtZero: true, position: 'left', title: { display: true, text: 'W' } },
+                        y1: { min: 0, max: 100, position: 'right', grid: { drawOnChartArea: false }, title: { display: true, text: '%' } }
+                    }
+                }
+            });
+
+            /* 2. 60-Min Grid Exchange Chart */
+            new Chart(document.getElementById('gridChart'), {
+                type: 'line',
+                data: {
+                    labels: lbls,
+                    datasets: [{ label: 'Grid W (+Exp / -Imp)', data: gPower, borderColor: '#38bdf8', backgroundColor: 'rgba(56, 189, 248, 0.18)', tension: 0.25, pointRadius: 0, fill: { target: 'origin' } }]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    layout: { padding: { bottom: 25 } },
+                    scales: {
+                        x: { grid: { display: false }, ticks: { maxTicksLimit: 7 } },
+                        y: { title: { display: true, text: 'W' } }
+                    }
+                }
+            });
+
+            /* 3. 48-Hour MPC Predictive Horizon Chart */
+            new Chart(document.getElementById('mpcHorizonChart'), {
+                type: 'bar',
+                data: {
+                    labels: rLabels,
+                    datasets: [
+                        { label: 'Spot Price (ct/kWh)', data: rRates, type: 'line', borderColor: '#a855f7', backgroundColor: 'rgba(168, 85, 247, 0.1)', borderWidth: 2, pointRadius: 2, yAxisID: 'yRate', order: 1 },
+                        { label: 'PV Forecast (Wh)', data: rPv, backgroundColor: 'rgba(250, 204, 21, 0.65)', yAxisID: 'yEnergy', order: 2 },
+                        { label: 'Scheduled OutWRte (W)', data: rDispatch, backgroundColor: '#38bdf8', yAxisID: 'yEnergy', order: 3 }
+                    ]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    interaction: { mode: 'index', intersect: false },
+                    layout: { padding: { bottom: 25 } },
+                    scales: {
+                        x: { grid: { display: false }, ticks: { maxTicksLimit: 12 } },
+                        yEnergy: { position: 'left', title: { display: true, text: 'Wh / W' } },
+                        yRate: { position: 'right', grid: { drawOnChartArea: false }, title: { display: true, text: 'ct/kWh' } }
+                    }
+                }
+            });
+
+            /* 4. 24h Summary Charts (A, B, C) */
+            const barColors = eRate.map((_, idx) => idx < window.currentDayStartIndex ? '#475569' : '#3b82f6');
+            const partialMedian = eRate.map((_, idx) => idx < window.currentDayStartIndex ? null : avgRateVal);
+
+            new Chart(document.getElementById('dailySummaryChartA'), {
+                type: 'bar',
+                data: {
+                    labels: lbls24,
+                    datasets: [
+                        { label: 'PV Produced (Wh)', data: window.pvProduced || [], backgroundColor: '#facc15' },
+                        { label: 'PV Estimated (Wh)', data: window.pvEstimated || [], backgroundColor: '#f97316' },
+                        { label: 'Radiation (W/m²)', data: window.sunGrad || [], backgroundColor: '#a855f7' }
+                    ]
+                },
+                options: { responsive: true, maintainAspectRatio: false, layout: { padding: { bottom: 25 } } }
+            });
+
+            new Chart(document.getElementById('dailySummaryChartB'), {
+                type: 'bar',
+                data: {
+                    labels: lbls24,
+                    datasets: [
+                        { label: 'Grid Export (Wh)', data: window.gridTo || [], backgroundColor: '#38bdf8' },
+                        { label: 'Grid Import (Wh)', data: window.gridFrom || [], backgroundColor: '#f43f5e' },
+                        { label: 'Battery Charge (Wh)', data: window.akkuCharge || [], backgroundColor: '#a855f7' },
+                        { label: 'Battery Discharge (Wh)', data: window.akkuDischarge || [], backgroundColor: '#22c55e' }
+                    ]
+                },
+                options: { responsive: true, maintainAspectRatio: false, layout: { padding: { bottom: 25 } } }
+            });
+
+            new Chart(document.getElementById('dailySummaryChartC'), {
+                type: 'bar',
+                data: {
+                    labels: lbls24,
+                    datasets: [
+                        { label: `Median (${avgRateVal.toFixed(2)} ct)`, data: partialMedian, type: 'line', borderColor: '#38bdf8', borderWidth: 2, pointRadius: 0 },
+                        { label: 'Rate (ct/kWh)', data: eRate, backgroundColor: barColors }
+                    ]
+                },
+                options: { responsive: true, maintainAspectRatio: false, layout: { padding: { bottom: 25 } } }
+            });
+        });
+    </script>
+</body>
+
+</html>

@@ -1,0 +1,30 @@
+# Compiled binaries
+sunny
+hems_control.cgi
+*.o
+
+# SQLite database files
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Generated dashboard data (produced at runtime by the daemon)
+html/energy_data.js
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+modbus_commands.txt
+
+# Local config overrides (contains secrets)
+conf.yml
