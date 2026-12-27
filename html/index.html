@@ -633,8 +633,38 @@
             });
 
             /* 3. 48-Hour MPC Predictive Horizon Chart */
+            /* Thin marker line at the current time (x-axis is hourly, ring starts at ringStartDate) */
+            const nowLinePlugin = {
+                id: 'nowLine',
+                afterDraw(chart) {
+                    const labels = chart.data.labels;
+                    const startStr = window.ringStartDate;
+                    if (!startStr || !labels || labels.length < 2) return;
+                    const start = new Date(startStr.replace(' ', 'T'));
+                    if (isNaN(start.getTime())) return;
+                    const frac = (Date.now() - start.getTime()) / 3600000;
+                    if (frac < 0 || frac > labels.length - 1) return;
+                    const x = chart.scales.x.getPixelForValue(frac);
+                    const { top, bottom } = chart.chartArea;
+                    const ctx = chart.ctx;
+                    ctx.save();
+                    ctx.strokeStyle = 'rgba(244, 63, 94, 0.9)';
+                    ctx.lineWidth = 1;
+                    ctx.setLineDash([4, 4]);
+                    ctx.beginPath();
+                    ctx.moveTo(x, top);
+                    ctx.lineTo(x, bottom);
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+                    ctx.fillStyle = 'rgba(244, 63, 94, 0.9)';
+                    ctx.font = '10px sans-serif';
+                    ctx.fillText('now', x + 3, top + 10);
+                    ctx.restore();
+                }
+            };
             new Chart(document.getElementById('mpcHorizonChart'), {
                 type: 'bar',
+                plugins: [nowLinePlugin],
                 data: {
                     labels: rLabels,
                     datasets: [
