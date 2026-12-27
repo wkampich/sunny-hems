@@ -89,7 +89,8 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path) {
     return -1;
   }
 
-  const char *sql_power = "SELECT epoch, bat, pvsum, fromgrid, togrid, rate "
+  const char *sql_power = "SELECT epoch, bat, pvsum, pwin, pwout, fromgrid, "
+                          "togrid, rate "
                           "FROM (SELECT * FROM power ORDER BY epoch DESC LIMIT "
                           "60) ORDER BY epoch ASC;";
 
@@ -102,6 +103,7 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path) {
   long timestamps[DASH_HISTORY_LEN];
   double batterySoC[DASH_HISTORY_LEN], pvPower[DASH_HISTORY_LEN];
   double gridRate[DASH_HISTORY_LEN], gridPower[DASH_HISTORY_LEN];
+  double last_pwin_w = 0.0, last_pwout_w = 0.0;
 
   double energyRate[24], pvEstimated[24], pvProduced[24], sunGrad[24];
   double gridTo[24], gridFrom[24], akkuCharge[24], akkuDischarge[24];
@@ -116,9 +118,11 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path) {
     timestamps[count_power] = (long)sqlite3_column_int64(stmt, 0);
     batterySoC[count_power] = sqlite3_column_double(stmt, 1);
     pvPower[count_power] = sqlite3_column_double(stmt, 2);
-    double fromGrid = sqlite3_column_double(stmt, 3);
-    double toGrid = sqlite3_column_double(stmt, 4);
-    double rate = sqlite3_column_double(stmt, 5);
+    last_pwin_w = sqlite3_column_double(stmt, 3);
+    last_pwout_w = sqlite3_column_double(stmt, 4);
+    double fromGrid = sqlite3_column_double(stmt, 5);
+    double toGrid = sqlite3_column_double(stmt, 6);
+    double rate = sqlite3_column_double(stmt, 7);
 
     gridPower[count_power] = toGrid - fromGrid;
     gridRate[count_power] = rate / 10.0;
@@ -333,11 +337,44 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path) {
   int last = count_power - 1;
   char sign = (gridPower[last] > 0.0) ? '+' : ' ';
 
-  /* Include active forced battery dispatch when estimating instantaneous house
-   * load */
-  double est_bat_w =
-      (active_mod == 2 || active_mod == 3) ? (double)active_out_w : 0.0;
-  double house_load_w = pvPower[last] - gridPower[last] + est_bat_w;
+  /* House load = sum of all consumers except the battery, taken directly from
+   * the inverter's P_Load. The flow table stores load_consumer as Wh per
+   * interval, so the newest row's value divided by its own interval length
+   * (epoch delta to the previous row) yields instantaneous W. */
+  double house_load_w = 0.0;
+  bool have_flow = false;
+  {
+    sqlite3_stmt *flow_stmt = NULL;
+    const char *sql_flow =
+        "SELECT epoch, load_consumer FROM "
+        "(SELECT epoch, load_consumer FROM flow ORDER BY epoch DESC LIMIT 2) "
+        "ORDER BY epoch ASC;";
+    if (sqlite3_prepare_v2(db, sql_flow, -1, &flow_stmt, NULL) == SQLITE_OK) {
+      long flow_ep[2] = {0, 0};
+      double flow_lc[2] = {0.0, 0.0};
+      int n = 0;
+      while (sqlite3_step(flow_stmt) == SQLITE_ROW && n < 2) {
+        flow_ep[n] = (long)sqlite3_column_int64(flow_stmt, 0);
+        flow_lc[n] = sqlite3_column_double(flow_stmt, 1);
+        n++;
+      }
+      if (n == 2 && flow_ep[1] > flow_ep[0]) {
+        house_load_w = flow_lc[1] * 3600.0 / (double)(flow_ep[1] - flow_ep[0]);
+        have_flow = true;
+      } else if (n == 1) {
+        house_load_w = flow_lc[0] * 60.0; /* assume 1-minute interval */
+        have_flow = true;
+      }
+      sqlite3_finalize(flow_stmt);
+    }
+  }
+
+  /* Fallback when no flow telemetry is available: power balance from the
+   * power table's watt readings (PV + import - export; note this still
+   * includes battery charge/discharge) */
+  if (!have_flow) {
+    house_load_w = pvPower[last] + last_pwin_w - last_pwout_w;
+  }
   if (house_load_w < 0.0)
     house_load_w = 0.0;
 
