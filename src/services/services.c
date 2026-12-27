@@ -430,8 +430,9 @@ void hems_service_push_influx_energy(const hems_endpoints_t *ep,
            "akku_charge=%.2f,akku_discharge=%.2f,grid_to=%.2f,grid_from=%.2f,"
            "load_consumer=%.2f,load_generator=%.2f,pv_production=%.2f,"
            "pv_estimation=%.1f\n",
-           flow_sums_wh[0], flow_sums_wh[1], flow_sums_wh[2], flow_sums_wh[3],
-           flow_sums_wh[4], flow_sums_wh[5], flow_sums_wh[6], estimated_wh);
+           /* charge, consumption and export are negative by convention */
+           -flow_sums_wh[0], flow_sums_wh[1], -flow_sums_wh[2], flow_sums_wh[3],
+           -flow_sums_wh[4], flow_sums_wh[5], flow_sums_wh[6], estimated_wh);
 
   char *resp = NULL;
   (void)hems_http_post(ep->influx_url, ep->influx_token, HEMS_CTYPE_TEXT, body,
