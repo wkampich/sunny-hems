@@ -436,7 +436,8 @@ int main(int argc, char *argv[]) {
    * 6. EVERY MINUTE: Atomic export of `energy_data.js`                 *
    * ------------------------------------------------------------------ */
   if (ep.dashboard_enabled && EXPORT_PATH) {
-    (void)hems_export_dashboard_js(db, EXPORT_PATH);
+    (void)hems_export_dashboard_js(db, EXPORT_PATH, cfg.t_wh_bat,
+                                   cfg.min_soc);
   }
 
   /* Clean up */

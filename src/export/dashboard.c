@@ -16,6 +16,7 @@
 #include <locale.h>
 #include <sqlite3.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -75,9 +76,12 @@ static void write_js_escaped_str(FILE *f, const char *s) {
  * @param db Pointer to the active SQLite database connection.
  * @param export_path The destination filepath (e.g.,
  * "/path/to/energy_data.js").
+ * @param t_wh_bat Total nominal battery capacity [Wh] from config.
+ * @param min_soc Minimum reserve SoC [%] from inverter/config.
  * @return int 0 on success, -1 on failure.
  */
-int hems_export_dashboard_js(sqlite3 *db, const char *export_path) {
+int hems_export_dashboard_js(sqlite3 *db, const char *export_path,
+                             int32_t t_wh_bat, int32_t min_soc) {
   if (!db || !export_path) {
     return -1;
   }
@@ -163,7 +167,7 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path) {
   /* Fetch active control parameters and window median spot price (`average`) in
    * one query. */
   const char *sql_ctrl =
-      "SELECT c.StorCtl_Mod, c.OutWRte, c.InOutWRte_RvrtTms, c.saved, "
+      "SELECT c.StorCtl_Mod, c.OutWRte, c.InOutWRte_RvrtTms, "
       "COALESCE(r.average, c.rate, "
       "  (SELECT rate FROM rate WHERE epoch_hour >= ?2 ORDER BY rate ASC "
       "LIMIT 1 OFFSET (SELECT COUNT(*)/2 FROM rate WHERE epoch_hour >= ?2))"
@@ -179,8 +183,7 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path) {
       active_mod = sqlite3_column_int(stmt, 0);
       active_out_w = sqlite3_column_int(stmt, 1);
       active_rvrt = sqlite3_column_int(stmt, 2);
-      saved_wh = sqlite3_column_double(stmt, 3);
-      medianRate = sqlite3_column_double(stmt, 4);
+      medianRate = sqlite3_column_double(stmt, 3);
     }
     sqlite3_finalize(stmt);
   }
@@ -336,6 +339,17 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path) {
 
   int last = count_power - 1;
   char sign = (gridPower[last] > 0.0) ? '+' : ' ';
+
+  /* Net usable battery energy above min_soc, computed from the latest SoC
+   * reading so the dashboard always reflects the current state rather than a
+   * stale value carried forward from a previous optimization slot. */
+  if (t_wh_bat > 0 && min_soc >= 0 && min_soc < 100) {
+    saved_wh = ((batterySoC[last] - (double)min_soc) * (double)t_wh_bat) /
+               100.0;
+    if (saved_wh < 0.0) {
+      saved_wh = 0.0;
+    }
+  }
 
   /* House load = sum of all consumers except the battery, taken directly from
    * the inverter's P_Load. The flow table stores load_consumer as Wh per
