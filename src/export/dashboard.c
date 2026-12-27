@@ -333,42 +333,11 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path) {
   int last = count_power - 1;
   char sign = (gridPower[last] > 0.0) ? '+' : ' ';
 
-  /* Actual house load from the inverter's measured site load (P_Load), stored
-   * per minute in the flow table as load_consumer [Wh per interval]. Convert
-   * back to W using the epoch delta between the last two samples. */
-  double house_load_w = -1.0;
-  {
-    sqlite3_stmt *flow_stmt = NULL;
-    const char *sql_flow =
-        "SELECT epoch, load_consumer FROM "
-        "(SELECT epoch, load_consumer FROM flow ORDER BY epoch DESC LIMIT 2) "
-        "ORDER BY epoch ASC;";
-    if (sqlite3_prepare_v2(db, sql_flow, -1, &flow_stmt, NULL) == SQLITE_OK) {
-      long flow_ep[2] = {0, 0};
-      double flow_lc[2] = {0.0, 0.0};
-      int n = 0;
-      while (sqlite3_step(flow_stmt) == SQLITE_ROW && n < 2) {
-        flow_ep[n] = (long)sqlite3_column_int64(flow_stmt, 0);
-        flow_lc[n] = sqlite3_column_double(flow_stmt, 1);
-        n++;
-      }
-      if (n == 2 && flow_ep[1] > flow_ep[0]) {
-        house_load_w =
-            (flow_lc[1] - flow_lc[0]) / ((double)(flow_ep[1] - flow_ep[0]) / 3600.0);
-      } else if (n == 1) {
-        house_load_w = flow_lc[0] * 60.0; /* assume 1-minute interval */
-      }
-      sqlite3_finalize(flow_stmt);
-    }
-  }
-
-  /* Fallback: energy-balance estimate from the power table when no flow
-   * telemetry is available yet */
-  if (house_load_w < 0.0) {
-    double est_bat_w =
-        (active_mod == 2 || active_mod == 3) ? (double)active_out_w : 0.0;
-    house_load_w = pvPower[last] - gridPower[last] + est_bat_w;
-  }
+  /* Include active forced battery dispatch when estimating instantaneous house
+   * load */
+  double est_bat_w =
+      (active_mod == 2 || active_mod == 3) ? (double)active_out_w : 0.0;
+  double house_load_w = pvPower[last] - gridPower[last] + est_bat_w;
   if (house_load_w < 0.0)
     house_load_w = 0.0;
 
