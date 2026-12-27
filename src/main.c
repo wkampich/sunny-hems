@@ -135,6 +135,7 @@ int main(int argc, char *argv[]) {
           &ep, mb_tel.bat_soc_pct, mb_tel.pv_dc_w,
           (ac_pwr_w > 0 ? ac_pwr_w : 0.0f), (ac_pwr_w < 0 ? -ac_pwr_w : 0.0f),
           flow_w[6] / 60.0f, flow_w[3], flow_w[2], 0.0f);
+      hems_service_push_influx_flow(&ep, flow_w);
     }
   }
 
@@ -143,7 +144,12 @@ int main(int argc, char *argv[]) {
    * ------------------------------------------------------------------ */
   if (minute == 0) {
     time_t completed_epoch = now - 3600;
-    (void)hems_db_rollup_hourly_energy(db, completed_epoch, NULL, NULL);
+    float est_wh = 0.0f;
+    float flow_sums_wh[7] = {0.0f};
+    if (hems_db_rollup_hourly_energy(db, completed_epoch, &est_wh,
+                                     flow_sums_wh) == SQLITE_OK) {
+      hems_service_push_influx_energy(&ep, est_wh, flow_sums_wh);
+    }
   }
 
   /* ------------------------------------------------------------------ *

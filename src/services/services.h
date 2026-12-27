@@ -76,6 +76,13 @@ void hems_service_push_influx_power(const hems_endpoints_t *ep, float bat_soc,
                                     float fromgrid_wh, float togrid_wh,
                                     float rate);
 
+void hems_service_push_influx_flow(const hems_endpoints_t *ep,
+                                   const float flow_w[7]);
+
+void hems_service_push_influx_energy(const hems_endpoints_t *ep,
+                                     float estimated_wh,
+                                     const float flow_sums_wh[7]);
+
 int hems_service_fetch_geosphere(sqlite3 *db, time_t now,
                                  const hems_endpoints_t *ep);
 

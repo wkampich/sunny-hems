@@ -390,6 +390,56 @@ void hems_service_push_influx_power(const hems_endpoints_t *ep, float bat_soc,
 }
 
 /**
+ * @brief Pushes instantaneous power-flow readings [W] to InfluxDB as
+ * `sensors,device=Flow`.
+ */
+void hems_service_push_influx_flow(const hems_endpoints_t *ep,
+                                   const float flow_w[7]) {
+  if (!ep || !ep->influx_url || ep->influx_url[0] == '\0' || !flow_w) {
+    return;
+  }
+
+  char body[512];
+  snprintf(body, sizeof(body),
+           "sensors,device=Flow,location=indoor "
+           "akku_charge=%.2f,akku_discharge=%.2f,grid_to=%.2f,grid_from=%.2f,"
+           "load_consumer=%.2f,load_producer=%.2f,pv_production=%.2f\n",
+           flow_w[0], flow_w[1], flow_w[2], flow_w[3], flow_w[4], flow_w[5],
+           flow_w[6]);
+
+  char *resp = NULL;
+  (void)hems_http_post(ep->influx_url, ep->influx_token, HEMS_CTYPE_TEXT, body,
+                       3, false, &resp);
+  free(resp);
+}
+
+/**
+ * @brief Pushes the completed hour's aggregated energy sums [Wh] to InfluxDB
+ * as `sensors,device=PowerMeter`.
+ */
+void hems_service_push_influx_energy(const hems_endpoints_t *ep,
+                                     float estimated_wh,
+                                     const float flow_sums_wh[7]) {
+  if (!ep || !ep->influx_url || ep->influx_url[0] == '\0' || !flow_sums_wh) {
+    return;
+  }
+
+  char body[512];
+  snprintf(body, sizeof(body),
+           "sensors,device=PowerMeter,location=indoor "
+           "akku_charge=%.2f,akku_discharge=%.2f,grid_to=%.2f,grid_from=%.2f,"
+           "load_consumer=%.2f,load_generator=%.2f,pv_production=%.2f,"
+           "pv_estimation=%.1f\n",
+           flow_sums_wh[0], flow_sums_wh[1], flow_sums_wh[2], flow_sums_wh[3],
+           flow_sums_wh[4], flow_sums_wh[5], flow_sums_wh[6], estimated_wh);
+
+  char *resp = NULL;
+  (void)hems_http_post(ep->influx_url, ep->influx_token, HEMS_CTYPE_TEXT, body,
+                       3, false, &resp);
+  free(resp);
+}
+
+/**
  * @brief Fetches Solcast PV forecasts and updates both `forecast` and the 48h
  * `rate` ring table.
  */
