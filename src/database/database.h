@@ -164,6 +164,17 @@ int hems_db_get_grid_guard(sqlite3 *db, bool *out_hold_active,
 bool hems_db_has_future_rates(sqlite3 *db, time_t base_epoch,
                               size_t required_hours);
 
+/**
+ * @brief Retrieves the spot rate of the current (hour-aligned) slot from the
+ * 48h `rate` ring table.
+ *
+ * @param db        Open SQLite handle.
+ * @param now_epoch Current UTC epoch; aligned to the top of the hour.
+ * @param out_rate  Output rate in raw ring units (0.1 ct/kWh).
+ * @return 0 on success, -1 if no rate exists for the current hour.
+ */
+int hems_db_get_current_rate(sqlite3 *db, time_t now_epoch, float *out_rate);
+
 #ifdef __cplusplus
 }
 #endif

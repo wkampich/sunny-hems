@@ -131,10 +131,14 @@ int main(int argc, char *argv[]) {
       (void)hems_db_persist_minute_telemetry(db, time_buf, day_buf, hour, now,
                                              mb_tel.bat_soc_pct, mb_tel.pv_dc_w,
                                              ac_pwr_w, flow_w);
+      /* Current hour's spot rate from the 48h ring (raw units, as legacy
+       * influx.c pushed it; the web dashboard divides by 10 for ct). */
+      float cur_rate = 0.0f;
+      (void)hems_db_get_current_rate(db, now, &cur_rate);
       hems_service_push_influx_power(
           &ep, mb_tel.bat_soc_pct, mb_tel.pv_dc_w,
           (ac_pwr_w > 0 ? ac_pwr_w : 0.0f), (ac_pwr_w < 0 ? -ac_pwr_w : 0.0f),
-          flow_w[6] / 60.0f, flow_w[3], flow_w[2], 0.0f);
+          flow_w[6] / 60.0f, flow_w[3], flow_w[2], cur_rate);
       hems_service_push_influx_flow(&ep, flow_w);
     }
   }

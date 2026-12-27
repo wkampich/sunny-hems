@@ -391,3 +391,29 @@ bool hems_db_has_future_rates(sqlite3 *db, time_t base_epoch,
 
   return (count >= (int)required_hours);
 }
+
+/**
+ * @brief Retrieves the spot rate of the current (hour-aligned) slot from the
+ * 48h `rate` ring table.
+ */
+int hems_db_get_current_rate(sqlite3 *db, time_t now_epoch, float *out_rate) {
+  if (!db || !out_rate) {
+    return -1;
+  }
+
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT rate FROM rate WHERE epoch_hour = ?1 LIMIT 1;",
+                         -1, &stmt, NULL) != SQLITE_OK) {
+    return -1;
+  }
+
+  sqlite3_bind_int64(stmt, 1, (sqlite3_int64)hems_align_hour(now_epoch));
+  int rc = -1;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    *out_rate = (float)sqlite3_column_double(stmt, 0);
+    rc = 0;
+  }
+  sqlite3_finalize(stmt);
+  return rc;
+}
