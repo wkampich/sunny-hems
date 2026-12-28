@@ -1036,19 +1036,39 @@ int optimizer_compute_schedule(hems_state_t *state,
 
           size_t charge_slots[HEMS_BUFFER_SIZE];
           size_t count = 0;
+          bool cur_slot_profitable = false;
 
           int32_t limit_off = (pd.is_peak == false && pd.start_offset > off)
                                   ? pd.start_offset
                                   : (off + 1);
 
+          /* Round-trip efficiency & battery wear gate: compute the maximum
+           * valley spot rate that remains profitable against the upcoming
+           * peak average rate. */
+          float avg_peak_rate = 0.0f;
+          bool has_profit_cap =
+              has_next_peak &&
+              (avg_rate_in_range(state, base_epoch, pd.start_offset,
+                                 pd.end_offset, false, &avg_peak_rate) == 0);
+          float max_profitable_rate =
+              (avg_peak_rate - HEMS_BATTERY_WEAR_CT) * HEMS_ROUND_TRIP_EFF;
+
           for (int32_t c_off = off;
                c_off < limit_off && count < HEMS_BUFFER_SIZE; c_off++) {
             time_t c_epoch = base_epoch + ((time_t)c_off * 3600);
             size_t c_idx = hems_epoch_to_slot(c_epoch);
-            if (state->ring[c_idx].valid &&
-                state->ring[c_idx].epoch_hour == c_epoch) {
-              charge_slots[count++] = c_idx;
+            if (!state->ring[c_idx].valid ||
+                state->ring[c_idx].epoch_hour != c_epoch) {
+              continue;
             }
+            if (has_profit_cap &&
+                state->ring[c_idx].rate >= max_profitable_rate) {
+              continue;
+            }
+            if (c_off == off) {
+              cur_slot_profitable = true;
+            }
+            charge_slots[count++] = c_idx;
           }
 
           /* Only excess PV after covering valley house load charges the
@@ -1074,20 +1094,6 @@ int optimizer_compute_schedule(hems_state_t *state,
             required_charge_wh = 0.0f;
           }
 
-          /* Round-trip efficiency & battery wear gate: only grid-charge when
-           * the upcoming peak price exceeds the break-even rate of the
-           * current valley slot. */
-          float avg_peak_rate = 0.0f;
-          if (has_next_peak &&
-              avg_rate_in_range(state, base_epoch, pd.start_offset,
-                                pd.end_offset, false, &avg_peak_rate) == 0) {
-            float break_even_rate =
-                (rd->rate / HEMS_ROUND_TRIP_EFF) + HEMS_BATTERY_WEAR_CT;
-            if (avg_peak_rate <= break_even_rate) {
-              required_charge_wh = 0.0f;
-            }
-          }
-
           /* Cap to the physical remaining battery capacity */
           float empty_wh = max_cap_wh - bat_netto;
           if (empty_wh < 0.0f)
@@ -1096,12 +1102,20 @@ int optimizer_compute_schedule(hems_state_t *state,
             required_charge_wh = empty_wh;
           }
 
-          distribute_charge_by_cost(state, charge_slots, count,
-                                    required_charge_wh, (float)max_charge,
-                                    rem_hour_frac);
+          if (required_charge_wh > 0.5f && count > 0) {
+            float first_slot_hours = cur_slot_profitable ? rem_hour_frac : 1.0f;
+            distribute_charge_by_cost(state, charge_slots, count,
+                                      required_charge_wh, (float)max_charge,
+                                      first_slot_hours);
+          }
 
-          disp.out_w_rte = state->schedule[slot_idx].out_w_rte;
-          disp.stor_ctl_mod = state->schedule[slot_idx].stor_ctl_mod;
+          if (required_charge_wh > 0.5f && cur_slot_profitable) {
+            disp.out_w_rte = state->schedule[slot_idx].out_w_rte;
+            disp.stor_ctl_mod = state->schedule[slot_idx].stor_ctl_mod;
+          } else {
+            disp.out_w_rte = 0;
+            disp.stor_ctl_mod = HEMS_CTL_MODE_AUTO;
+          }
 
         } else {
           disp.out_w_rte = 0;
