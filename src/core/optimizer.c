@@ -19,6 +19,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef HEMS_ROUND_TRIP_EFF
+#define HEMS_ROUND_TRIP_EFF 0.85f /* AC/hybrid LFP round-trip efficiency */
+#endif
+
+#ifndef HEMS_BATTERY_WEAR_CT
+#define HEMS_BATTERY_WEAR_CT 2.5f /* Degradation / cycle cost in ct/kWh */
+#endif
+
 /* ========================================================================== *
  * Internal Helpers                                                           *
  * ========================================================================== */
@@ -357,6 +365,23 @@ static int compare_floats_safe(const void *a, const void *b) {
   return 0;
 }
 
+/**
+ * @brief Sorts an array of rates in-place and returns the capped median.
+ *
+ * Matches the SQLite window median query:
+ * `WHERE row_num IN ((total_rows + 1) / 2, (total_rows + 2) / 2)`.
+ */
+static float compute_median_sorted(float *arr, size_t n, float max_avg) {
+  if (n == 0) {
+    return 0.0f;
+  }
+  qsort(arr, n, sizeof(float), compare_floats_safe);
+  size_t mid1 = (n - 1) / 2;
+  size_t mid2 = n / 2;
+  float med = 0.5f * (arr[mid1] + arr[mid2]);
+  return (med > max_avg) ? max_avg : med;
+}
+
 int optimizer_compute_rate_stats(hems_state_t *state, time_t base_epoch,
                                  size_t horizon_hours,
                                  const hems_config_t *cfg) {
@@ -365,13 +390,36 @@ int optimizer_compute_rate_stats(hems_state_t *state, time_t base_epoch,
     return -1;
   }
 
-  float sorted_rates[HEMS_BUFFER_SIZE];
+  /* Up to 3 local calendar days can appear in a 48h rolling window */
+  float day_rates[3][HEMS_BUFFER_SIZE];
+  size_t day_counts[3] = {0, 0, 0};
+  int32_t slot_day[HEMS_BUFFER_SIZE];
+
   size_t valid_count = 0;
   float min_rate = FLT_MAX;
   float max_rate = -FLT_MAX;
   double sum_rate = 0.0;
 
+  /* 1. Include earlier hours of "today" still in the ring buffer so today's
+   *    median stays anchored even in the late evening (e.g., 21:00-23:00). */
+  const hems_slot_t *base_slot = get_slot_at_offset(state, base_epoch, 0);
+  if (base_slot && base_slot->local_hour > 0) {
+    int32_t cur_lh = base_slot->local_hour;
+    for (int32_t back = 1; back <= cur_lh && back < HEMS_BUFFER_SIZE; back++) {
+      const hems_slot_t *prev = get_slot_at_offset(state, base_epoch, -back);
+      if (!prev || prev->local_hour >= cur_lh) {
+        break;
+      }
+      day_rates[0][day_counts[0]++] = prev->rate;
+    }
+  }
+
+  /* 2. Scan forward horizon, tracking local calendar day rollovers */
+  int32_t cur_day = 0;
+  int32_t prev_lh = -1;
+
   for (size_t h = 0; h < horizon_hours; h++) {
+    slot_day[h] = -1;
     time_t slot_epoch = base_epoch + ((time_t)h * 3600);
     size_t idx = hems_epoch_to_slot(slot_epoch);
     hems_slot_t *slot = &state->ring[idx];
@@ -380,13 +428,23 @@ int optimizer_compute_rate_stats(hems_state_t *state, time_t base_epoch,
       continue;
     }
 
+    if (prev_lh >= 0 && slot->local_hour < prev_lh && cur_day < 2) {
+      cur_day++;
+    }
+    prev_lh = slot->local_hour;
+    slot_day[h] = cur_day;
+
     float r = slot->rate;
-    sorted_rates[valid_count++] = r;
+    if (day_counts[cur_day] < HEMS_BUFFER_SIZE) {
+      day_rates[cur_day][day_counts[cur_day]++] = r;
+    }
+
     sum_rate += (double)r;
     if (r < min_rate)
       min_rate = r;
     if (r > max_rate)
       max_rate = r;
+    valid_count++;
   }
 
   if (valid_count == 0) {
@@ -394,38 +452,30 @@ int optimizer_compute_rate_stats(hems_state_t *state, time_t base_epoch,
   }
 
   float mean_rate = (float)(sum_rate / (double)valid_count);
-
-  /* Use the safe float comparator so fractional differences aren't truncated to
-   * 0 */
-  qsort(sorted_rates, valid_count, sizeof(float), compare_floats_safe);
-
-  /* Compute exact median matching SQLite window query:
-   * WHERE row_num IN ((total_rows + 1) / 2, (total_rows + 2) / 2) */
-  size_t mid1 = (valid_count - 1) / 2;
-  size_t mid2 = valid_count / 2;
-  float median_rate = 0.5f * (sorted_rates[mid1] + sorted_rates[mid2]);
-
-  if (median_rate > cfg->max_avg) {
-    median_rate = cfg->max_avg;
+  float day_medians[3] = {0.0f, 0.0f, 0.0f};
+  for (int d = 0; d < 3; d++) {
+    if (day_counts[d] > 0) {
+      day_medians[d] =
+          compute_median_sorted(day_rates[d], day_counts[d], cfg->max_avg);
+    }
   }
 
   state->window_min_rate = min_rate;
   state->window_max_rate = max_rate;
   state->window_mean_rate = mean_rate;
-  state->window_median_rate = median_rate;
+  state->window_median_rate =
+      day_medians[0]; /* Keep dashboard anchored to today */
 
-  /* Populate buy, sell, and average on each slot (port of db_set_rate) */
   float denom_buy = mean_rate - min_rate;
   float denom_sell = max_rate - mean_rate;
 
   for (size_t h = 0; h < horizon_hours; h++) {
+    if (slot_day[h] < 0) {
+      continue;
+    }
     time_t slot_epoch = base_epoch + ((time_t)h * 3600);
     size_t idx = hems_epoch_to_slot(slot_epoch);
     hems_slot_t *slot = &state->ring[idx];
-
-    if (!slot->valid || slot->epoch_hour != slot_epoch) {
-      continue;
-    }
 
     float buy = (fabsf(denom_buy) > 1e-6f)
                     ? (1.0f + ((mean_rate - slot->rate) / denom_buy))
@@ -436,7 +486,7 @@ int optimizer_compute_rate_stats(hems_state_t *state, time_t base_epoch,
 
     slot->buy = (buy < 0.0f) ? 0.0f : buy;
     slot->sell = (sell < 0.0f) ? 0.0f : sell;
-    slot->average = median_rate;
+    slot->average = day_medians[slot_day[h]]; /* Per-day median */
   }
 
   return 0;
@@ -455,11 +505,9 @@ size_t optimizer_detect_peaks(hems_state_t *state, time_t base_epoch,
   int32_t peak_local_hours[HEMS_BUFFER_SIZE];
   size_t num_peak_hours = 0;
 
-  float threshold = state->window_median_rate;
-
   for (size_t h = 0; h < horizon_hours && h < HEMS_BUFFER_SIZE; h++) {
     const hems_slot_t *slot = get_slot_at_offset(state, base_epoch, (int32_t)h);
-    if (slot && slot->rate > threshold) {
+    if (slot && slot->rate > slot->average) {
       peak_offsets[num_peak_hours] = (int32_t)h;
       peak_local_hours[num_peak_hours] = slot->local_hour;
       num_peak_hours++;
@@ -636,18 +684,54 @@ static bool find_active_or_next_peak(const hems_state_t *state,
 }
 
 /**
- * @brief Distributes a total required charge (in Wh) across a set of target
- * hourly slots, weighting the charge heavily toward slots with the lowest spot
- * market prices and accounting for a fractional first hour when running on
- * sub-hour intervals.
+ * @brief Candidate slot descriptor used for merit-order (cheapest-first)
+ * grid-charging allocation.
+ */
+typedef struct {
+  size_t slot_idx; /**< Ring buffer index (`0..HEMS_BUFFER_SIZE - 1`). */
+  size_t
+      orig_order; /**< Chronological position for deterministic tie-breaking. */
+  float rate;     /**< Raw spot price [ct/kWh] for cross-midnight comparison. */
+  float hours; /**< Effective duration [h] (`rem_hour_frac` for slot 0, `1.0f`
+                  otherwise). */
+} charge_slot_cand_t;
+
+/**
+ * @brief `qsort()` comparator ordering `charge_slot_cand_t` by raw spot price
+ * ascending, breaking ties chronologically.
+ */
+static int compare_charge_cands(const void *a, const void *b) {
+  const charge_slot_cand_t *ca = (const charge_slot_cand_t *)a;
+  const charge_slot_cand_t *cb = (const charge_slot_cand_t *)b;
+  if (ca->rate < cb->rate)
+    return -1;
+  if (ca->rate > cb->rate)
+    return 1;
+  /* Tie-break: prefer earlier slot */
+  if (ca->orig_order < cb->orig_order)
+    return -1;
+  if (ca->orig_order > cb->orig_order)
+    return 1;
+  return 0;
+}
+
+/**
+ * @brief Distributes a total required charge (in Wh) across target off-peak
+ * slots using strict cheapest-first merit-order allocation.
+ *
+ * Sorts `charge_slots` by raw spot price (`slot->rate`) ascending so
+ * pre-midnight and post-midnight hours are compared directly without per-day
+ * normalization bias, filling each slot up to `max_charge_w * slot_hours` and
+ * accounting for a fractional first hour on sub-hour ticks.
  *
  * @param state            The active HEMS state containing the ring buffer.
- * @param charge_slots     Array of slot indices (0..47) targeted for charging.
- * @param count            Number of valid indices in charge_slots.
+ * @param charge_slots     Array of slot indices (`0..47`) targeted for
+ * charging.
+ * @param count            Number of valid indices in `charge_slots`.
  * @param total_req_wh     Total energy required to charge (positive Wh).
  * @param max_charge_w     Maximum allowed charging power of the inverter (W).
  * @param first_slot_hours Remaining duration (in hours) of `charge_slots[0]`
- * (`rem_hour_frac`).
+ *                         (`rem_hour_frac`).
  */
 static void distribute_charge_by_cost(hems_state_t *state,
                                       const size_t charge_slots[], size_t count,
@@ -660,78 +744,36 @@ static void distribute_charge_by_cost(hems_state_t *state,
   if (first_slot_hours <= 0.05f || first_slot_hours > 1.0f) {
     first_slot_hours = 1.0f;
   }
-
-  float weights[HEMS_BUFFER_SIZE] = {0.0f};
-  float slot_hours[HEMS_BUFFER_SIZE] = {0.0f};
-  bool locked[HEMS_BUFFER_SIZE] = {false};
-  float alloc_wh[HEMS_BUFFER_SIZE] = {0.0f};
-
   if (count > HEMS_BUFFER_SIZE) {
     count = HEMS_BUFFER_SIZE;
   }
 
-  /* 1. Initialize per-slot weights and effective durations */
+  charge_slot_cand_t cands[HEMS_BUFFER_SIZE];
   for (size_t i = 0; i < count; i++) {
     size_t idx = charge_slots[i];
-    const hems_slot_t *slot = &state->ring[idx];
-    float buy_w = (slot->buy > 1.0f) ? (slot->buy * slot->buy) : 1.0f;
-    slot_hours[i] = (i == 0) ? first_slot_hours : 1.0f;
-    /* Weight by both price attractiveness and available time in the slot */
-    weights[i] = buy_w * slot_hours[i];
-    locked[i] = false;
-    alloc_wh[i] = 0.0f;
+    cands[i].slot_idx = idx;
+    cands[i].orig_order = i;
+    cands[i].rate = state->ring[idx].rate;
+    cands[i].hours = (i == 0) ? first_slot_hours : 1.0f;
   }
 
-  /* 2. Water-filling allocation: if any slot hits max_charge_w, clamp it and
-   * redistribute the excess Wh across the remaining unlocked slots. */
+  /* Sort strictly by raw spot price (ct/kWh) ascending across midnight */
+  qsort(cands, count, sizeof(charge_slot_cand_t), compare_charge_cands);
+
   float remaining_wh = total_req_wh;
-
-  for (size_t pass = 0; pass < count && remaining_wh > 0.5f; pass++) {
-    float unlocked_weight = 0.0f;
-    for (size_t i = 0; i < count; i++) {
-      if (!locked[i]) {
-        unlocked_weight += weights[i];
-      }
-    }
-    if (unlocked_weight <= 0.0f) {
-      break;
-    }
-
-    bool any_clamped = false;
-    for (size_t i = 0; i < count; i++) {
-      if (locked[i]) {
-        continue;
-      }
-      float cap_wh = max_charge_w * slot_hours[i];
-      float share_wh = remaining_wh * (weights[i] / unlocked_weight);
-
-      if (share_wh >= cap_wh) {
-        alloc_wh[i] = cap_wh;
-        locked[i] = true;
-        remaining_wh -= cap_wh;
-        any_clamped = true;
-      } else {
-        alloc_wh[i] = share_wh;
-      }
-    }
-
-    if (!any_clamped) {
-      break;
-    }
-  }
-
-  /* 3. Convert allocated Wh per slot into continuous Watt command (OutWRte) */
   for (size_t i = 0; i < count; i++) {
-    size_t idx = charge_slots[i];
+    size_t idx = cands[i].slot_idx;
     hems_dispatch_t *d = &state->schedule[idx];
 
-    if (alloc_wh[i] <= 0.5f) {
+    if (remaining_wh <= 0.5f) {
       d->out_w_rte = 0;
       d->stor_ctl_mod = HEMS_CTL_MODE_AUTO;
       continue;
     }
 
-    float target_w = alloc_wh[i] / slot_hours[i];
+    float cap_wh = max_charge_w * cands[i].hours;
+    float alloc_wh = fminf(remaining_wh, cap_wh);
+    float target_w = alloc_wh / cands[i].hours;
     if (target_w > max_charge_w) {
       target_w = max_charge_w;
     }
@@ -739,6 +781,7 @@ static void distribute_charge_by_cost(hems_state_t *state,
     d->out_w_rte = (int16_t)(-lroundf(target_w));
     clamp_charge_power(&d->out_w_rte, (int32_t)max_charge_w);
     d->stor_ctl_mod = HEMS_CTL_MODE_OUT;
+    remaining_wh -= alloc_wh;
   }
 }
 
@@ -815,6 +858,12 @@ int optimizer_compute_schedule(hems_state_t *state,
     float ac_cons =
         (off == 0) ? (telemetry->ac_grid_power_w * step_hours) : 0.0f;
     float slot_weighted_prod = rd->produce * weight_ratio;
+    if (off == 0) {
+      /* Blend live PV telemetry (70%) with the hourly Solcast forecast (30%)
+       * so sudden cloud cover is reflected immediately. */
+      float live_pv_w = fmaxf(0.0f, telemetry->pv_power_w);
+      slot_weighted_prod = 0.7f * live_pv_w + 0.3f * slot_weighted_prod;
+    }
 
     hems_peak_period_t pd;
     bool has_next_peak = find_active_or_next_peak(state, off, &pd);
@@ -1002,19 +1051,47 @@ int optimizer_compute_schedule(hems_state_t *state,
             }
           }
 
-          /* Total energy required from grid before peak = peak deficit minus
-           * net expected solar surplus in the valley minus current battery
-           * netto. */
+          /* Only excess PV after covering valley house load charges the
+           * battery */
+          float valley_net_surplus = 0.0f;
+          for (int32_t v = off; v < limit_off; v++) {
+            const hems_slot_t *vs = get_slot_at_offset(state, base_epoch, v);
+            if (!vs) {
+              continue;
+            }
+            float frac = (v == off) ? rem_hour_frac : 1.0f;
+            float prod_v =
+                (v == off) ? slot_weighted_prod : (vs->produce * weight_ratio);
+            float net_v = (prod_v + vs->consume) * frac;
+            if (net_v > 0.0f) {
+              valley_net_surplus += net_v;
+            }
+          }
+
           float required_charge_wh =
-              -(pd.sum_consume + pd.sum_produce) - bat_netto;
-          if (required_charge_wh < 0.0f)
+              (-pd.sum_consume) - valley_net_surplus - bat_netto;
+          if (required_charge_wh < 0.0f) {
             required_charge_wh = 0.0f;
+          }
+
+          /* Round-trip efficiency & battery wear gate: only grid-charge when
+           * the upcoming peak price exceeds the break-even rate of the
+           * current valley slot. */
+          float avg_peak_rate = 0.0f;
+          if (has_next_peak &&
+              avg_rate_in_range(state, base_epoch, pd.start_offset,
+                                pd.end_offset, false, &avg_peak_rate) == 0) {
+            float break_even_rate =
+                (rd->rate / HEMS_ROUND_TRIP_EFF) + HEMS_BATTERY_WEAR_CT;
+            if (avg_peak_rate <= break_even_rate) {
+              required_charge_wh = 0.0f;
+            }
+          }
 
           /* Cap to the physical remaining battery capacity */
           float empty_wh = max_cap_wh - bat_netto;
           if (empty_wh < 0.0f)
             empty_wh = 0.0f;
-
           if (required_charge_wh > empty_wh) {
             required_charge_wh = empty_wh;
           }

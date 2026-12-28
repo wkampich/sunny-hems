@@ -72,11 +72,17 @@ int optimizer_predict_consumption(const hems_load_history_t *history,
                                   float *out_consume);
 
 /**
- * @brief Computes min, max, arithmetic mean, median, and normalized buy/sell
+ * @brief Computes global min/max/mean, per-day medians, and normalized buy/sell
  * factors.
  *
  * Replaces `ctrl_rate_median()`, `db_get_rate()`, and `db_set_rate()`. Operates
  * purely in RAM over `[base_epoch, base_epoch + horizon_hours * 3600)`.
+ *
+ * Medians are partitioned by local calendar day (including earlier hours of the
+ * current day still present in the 48h ring buffer) and written to each slot's
+ * `average` field, keeping today's peak/off-peak threshold stable when next-day
+ * spot prices arrive. Global `min`, `max`, `mean`, `buy`, and `sell` remain
+ * horizon-wide so buy/sell weights stay comparable across midnight.
  *
  * @param state         In-memory HEMS state containing the 48h `ring` buffer.
  * @param base_epoch    Hour-aligned start epoch of the evaluation window.
@@ -93,7 +99,8 @@ int optimizer_compute_rate_stats(hems_state_t *state, time_t base_epoch,
  * @brief Identifies contiguous peak price periods and aggregates energy/weight
  * sums.
  *
- * Replaces `get_peak()`, `ctrl_diff_sum()`, and `ctrl_rate_sum()`.
+ * Replaces `get_peak()`, `ctrl_diff_sum()`, and `ctrl_rate_sum()`. Classifies
+ * each slot as peak when `slot->rate > slot->average` (per-day median).
  *
  * @param state         In-memory HEMS state (reads `ring`, populates `peaks`).
  * @param base_epoch    Hour-aligned start epoch of the look-ahead window.
@@ -128,7 +135,9 @@ int optimizer_simulate_load_shift(const hems_state_t *state, time_t base_epoch,
  * @brief Executes the full battery and heat-pump dispatch optimization in RAM.
  *
  * Replaces `db_get_control()`, `db_query_peak_data()`, `chk_saved_value()`,
- * `chk_charge_value()`, and `chk_discharge_value()`.
+ * `chk_charge_value()`, and `chk_discharge_value()`. Blends live PV telemetry
+ * into the active hour (`off == 0`), accounts for net valley PV surplus, and
+ * enforces a round-trip efficiency and battery wear gate before grid charging.
  *
  * @param state        In-memory HEMS state (reads `ring`/`peaks`, writes
  * `schedule`).
