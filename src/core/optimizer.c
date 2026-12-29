@@ -23,8 +23,14 @@
 #define HEMS_ROUND_TRIP_EFF 0.85f /* AC/hybrid LFP round-trip efficiency */
 #endif
 
-#ifndef HEMS_BATTERY_WEAR_CT
-#define HEMS_BATTERY_WEAR_CT 2.5f /* Degradation / cycle cost in ct/kWh */
+#ifndef HEMS_BATTERY_WEAR_EUR_MWH
+#define HEMS_BATTERY_WEAR_EUR_MWH \
+  25.0f /* Degradation / cycle cost in EUR/MWh (25.0 = 2.5 ct/kWh) */
+#endif
+
+#ifndef HEMS_CHEAP_BAND_EUR_MWH
+#define HEMS_CHEAP_BAND_EUR_MWH \
+  5.0f /* Price band (0.5 ct/kWh) for flat-power charging distribution */
 #endif
 
 /* ========================================================================== *
@@ -691,7 +697,7 @@ typedef struct {
   size_t slot_idx; /**< Ring buffer index (`0..HEMS_BUFFER_SIZE - 1`). */
   size_t
       orig_order; /**< Chronological position for deterministic tie-breaking. */
-  float rate;     /**< Raw spot price [ct/kWh] for cross-midnight comparison. */
+  float rate; /**< Raw spot price [EUR/MWh] for cross-midnight comparison. */
   float hours; /**< Effective duration [h] (`rem_hour_frac` for slot 0, `1.0f`
                   otherwise). */
 } charge_slot_cand_t;
@@ -717,12 +723,14 @@ static int compare_charge_cands(const void *a, const void *b) {
 
 /**
  * @brief Distributes a total required charge (in Wh) across target off-peak
- * slots using strict cheapest-first merit-order allocation.
+ * slots using tiered flat-power merit-order allocation.
  *
  * Sorts `charge_slots` by raw spot price (`slot->rate`) ascending so
  * pre-midnight and post-midnight hours are compared directly without per-day
- * normalization bias, filling each slot up to `max_charge_w * slot_hours` and
- * accounting for a fractional first hour on sub-hour ticks.
+ * normalization bias. Groups slots within `HEMS_CHEAP_BAND_EUR_MWH` of the
+ * tier minimum and distributes charge at a flat power across the tier to avoid
+ * high grid peak power, spilling to the next tier only if `max_charge_w` is
+ * reached.
  *
  * @param state            The active HEMS state containing the ring buffer.
  * @param charge_slots     Array of slot indices (`0..47`) targeted for
@@ -757,31 +765,50 @@ static void distribute_charge_by_cost(hems_state_t *state,
     cands[i].hours = (i == 0) ? first_slot_hours : 1.0f;
   }
 
-  /* Sort strictly by raw spot price (ct/kWh) ascending across midnight */
+  /* Sort strictly by raw spot price (EUR/MWh) ascending across midnight */
   qsort(cands, count, sizeof(charge_slot_cand_t), compare_charge_cands);
 
   float remaining_wh = total_req_wh;
-  for (size_t i = 0; i < count; i++) {
-    size_t idx = cands[i].slot_idx;
-    hems_dispatch_t *d = &state->schedule[idx];
+  size_t i = 0;
 
+  while (i < count) {
     if (remaining_wh <= 0.5f) {
+      size_t idx = cands[i].slot_idx;
+      hems_dispatch_t *d = &state->schedule[idx];
       d->out_w_rte = 0;
       d->stor_ctl_mod = HEMS_CTL_MODE_AUTO;
+      i++;
       continue;
     }
 
-    float cap_wh = max_charge_w * cands[i].hours;
-    float alloc_wh = fminf(remaining_wh, cap_wh);
-    float target_w = alloc_wh / cands[i].hours;
+    /* Group consecutive cheap slots within HEMS_CHEAP_BAND_EUR_MWH */
+    float tier_max_rate = cands[i].rate + HEMS_CHEAP_BAND_EUR_MWH;
+    size_t tier_end = i + 1;
+    float tier_hours = cands[i].hours;
+
+    while (tier_end < count && cands[tier_end].rate <= tier_max_rate) {
+      tier_hours += cands[tier_end].hours;
+      tier_end++;
+    }
+
+    /* Constant flat power across all slots in this cheap tier */
+    float tier_cap_wh = max_charge_w * tier_hours;
+    float tier_alloc_wh = fminf(remaining_wh, tier_cap_wh);
+    float target_w = (tier_hours > 0.0f) ? (tier_alloc_wh / tier_hours) : 0.0f;
     if (target_w > max_charge_w) {
       target_w = max_charge_w;
     }
 
-    d->out_w_rte = (int16_t)(-lroundf(target_w));
-    clamp_charge_power(&d->out_w_rte, (int32_t)max_charge_w);
-    d->stor_ctl_mod = HEMS_CTL_MODE_OUT;
-    remaining_wh -= alloc_wh;
+    for (size_t k = i; k < tier_end; k++) {
+      size_t idx = cands[k].slot_idx;
+      hems_dispatch_t *d = &state->schedule[idx];
+      d->out_w_rte = (int16_t)(-lroundf(target_w));
+      clamp_charge_power(&d->out_w_rte, (int32_t)max_charge_w);
+      d->stor_ctl_mod = HEMS_CTL_MODE_OUT;
+    }
+
+    remaining_wh -= tier_alloc_wh;
+    i = tier_end;
   }
 }
 
@@ -1051,7 +1078,7 @@ int optimizer_compute_schedule(hems_state_t *state,
               (avg_rate_in_range(state, base_epoch, pd.start_offset,
                                  pd.end_offset, false, &avg_peak_rate) == 0);
           float max_profitable_rate =
-              (avg_peak_rate - HEMS_BATTERY_WEAR_CT) * HEMS_ROUND_TRIP_EFF;
+              (avg_peak_rate - HEMS_BATTERY_WEAR_EUR_MWH) * HEMS_ROUND_TRIP_EFF;
 
           for (int32_t c_off = off;
                c_off < limit_off && count < HEMS_BUFFER_SIZE; c_off++) {

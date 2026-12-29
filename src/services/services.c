@@ -18,6 +18,7 @@
 #include "http_client.h"
 
 #include <jansson.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -431,8 +432,9 @@ void hems_service_push_influx_energy(const hems_endpoints_t *ep,
            "load_consumer=%.2f,load_generator=%.2f,pv_production=%.2f,"
            "pv_estimation=%.1f\n",
            /* charge, consumption and export are negative by convention */
-           -flow_sums_wh[0], flow_sums_wh[1], -flow_sums_wh[2], flow_sums_wh[3],
-           -flow_sums_wh[4], flow_sums_wh[5], flow_sums_wh[6], estimated_wh);
+           -fabsf(flow_sums_wh[0]), flow_sums_wh[1], -fabsf(flow_sums_wh[2]),
+           flow_sums_wh[3], -fabsf(flow_sums_wh[4]), flow_sums_wh[5],
+           flow_sums_wh[6], estimated_wh);
 
   char *resp = NULL;
   (void)hems_http_post(ep->influx_url, ep->influx_token, HEMS_CTYPE_TEXT, body,

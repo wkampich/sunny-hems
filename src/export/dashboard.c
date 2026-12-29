@@ -14,6 +14,7 @@
 #include "dashboard.h"
 
 #include <locale.h>
+#include <math.h>
 #include <sqlite3.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -128,7 +129,7 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path,
     double toGrid = sqlite3_column_double(stmt, 6);
     double rate = sqlite3_column_double(stmt, 7);
 
-    gridPower[count_power] = toGrid - fromGrid;
+    gridPower[count_power] = toGrid - fromGrid; /* export > 0, import < 0 */
     gridRate[count_power] = rate / 10.0;
     count_power++;
   }
@@ -148,10 +149,13 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path,
     pvEstimated[count_energy] = sqlite3_column_double(stmt, 2);
     pvProduced[count_energy] = sqlite3_column_double(stmt, 3);
     sunGrad[count_energy] = sqlite3_column_double(stmt, 4);
-    gridTo[count_energy] = -sqlite3_column_double(stmt, 5);
-    gridFrom[count_energy] = -sqlite3_column_double(stmt, 6);
-    akkuCharge[count_energy] = sqlite3_column_double(stmt, 7);
-    akkuDischarge[count_energy] = sqlite3_column_double(stmt, 8);
+    gridTo[count_energy] = fabs(sqlite3_column_double(stmt, 5)); /* export: + */
+    gridFrom[count_energy] =
+        -fabs(sqlite3_column_double(stmt, 6)); /* import: - */
+    akkuCharge[count_energy] =
+        -fabs(sqlite3_column_double(stmt, 7)); /* charge: - */
+    akkuDischarge[count_energy] =
+        fabs(sqlite3_column_double(stmt, 8)); /* discharge: + */
     count_energy++;
   }
   sqlite3_finalize(stmt);
@@ -344,8 +348,8 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path,
    * reading so the dashboard always reflects the current state rather than a
    * stale value carried forward from a previous optimization slot. */
   if (t_wh_bat > 0 && min_soc >= 0 && min_soc < 100) {
-    saved_wh = ((batterySoC[last] - (double)min_soc) * (double)t_wh_bat) /
-               100.0;
+    saved_wh =
+        ((batterySoC[last] - (double)min_soc) * (double)t_wh_bat) / 100.0;
     if (saved_wh < 0.0) {
       saved_wh = 0.0;
     }
@@ -369,15 +373,19 @@ int hems_export_dashboard_js(sqlite3 *db, const char *export_path,
       int n = 0;
       while (sqlite3_step(flow_stmt) == SQLITE_ROW && n < 2) {
         flow_ep[n] = (long)sqlite3_column_int64(flow_stmt, 0);
-        flow_lc[n] = sqlite3_column_double(flow_stmt, 1);
+        flow_lc[n] = fabs(sqlite3_column_double(flow_stmt, 1));
         n++;
       }
-      if (n == 2 && flow_ep[1] > flow_ep[0]) {
-        house_load_w = flow_lc[1] * 3600.0 / (double)(flow_ep[1] - flow_ep[0]);
-        have_flow = true;
-      } else if (n == 1) {
-        house_load_w = flow_lc[0] * 60.0; /* assume 1-minute interval */
-        have_flow = true;
+      if (n >= 1 && (now - (time_t)flow_ep[n - 1]) <= 300) {
+        if (n == 2 && flow_ep[1] > flow_ep[0] &&
+            (flow_ep[1] - flow_ep[0]) <= 3600) {
+          house_load_w =
+              flow_lc[1] * 3600.0 / (double)(flow_ep[1] - flow_ep[0]);
+          have_flow = true;
+        } else {
+          house_load_w = flow_lc[n - 1] * 60.0; /* assume 1-minute interval */
+          have_flow = true;
+        }
       }
       sqlite3_finalize(flow_stmt);
     }

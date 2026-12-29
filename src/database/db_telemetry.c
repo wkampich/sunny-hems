@@ -329,7 +329,11 @@ int hems_db_persist_minute_telemetry(sqlite3 *db, const char *pwr_date,
   sqlite3_bind_int(stmt, 3, hour);
   sqlite3_bind_int64(stmt, 4, (sqlite3_int64)now);
   for (int i = 0; i < 7; i++) {
-    sqlite3_bind_double(stmt, 5 + i, (double)(flow_w[i] * dt_flow_h));
+    float val_wh = flow_w[i] * dt_flow_h;
+    if ((i == 0 || i == 2 || i == 4) && val_wh > 0.0f) {
+      val_wh = -val_wh;
+    }
+    sqlite3_bind_double(stmt, 5 + i, (double)val_wh);
   }
 
   if (sqlite3_step(stmt) != SQLITE_DONE) {
