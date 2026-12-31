@@ -16,6 +16,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,6 +104,10 @@ void hems_config_init_defaults(hems_config_t *cfg, hems_endpoints_t *ep) {
   cfg->min_soc = HEMS_DEFAULT_MIN_SOC;
   cfg->max_energy = HEMS_DEFAULT_MAX_ENERGY;
   cfg->max_grid = HEMS_DEFAULT_MAX_GRID_W;
+  cfg->round_trip_eff = HEMS_DEFAULT_ROUND_TRIP_EFF;
+  cfg->battery_wear_eur_mwh = HEMS_DEFAULT_BATTERY_WEAR_EUR_MWH;
+  cfg->cheap_band_eur_mwh = HEMS_DEFAULT_CHEAP_BAND_EUR_MWH;
+  cfg->hold_spread_eur_mwh = HEMS_DEFAULT_HOLD_SPREAD_EUR_MWH;
   cfg->pv_count = HEMS_DEFAULT_PV_COUNT;
   cfg->history = HEMS_DEFAULT_HISTORY_WEEKS;
   cfg->interval_min = HEMS_DEFAULT_INTERVAL_MIN;
@@ -144,6 +149,24 @@ void hems_config_free(hems_endpoints_t *ep) {
  */
 static bool is_yes(const char *val) {
   return val && (val[0] == 'y' || val[0] == 'Y');
+}
+
+/**
+ * @brief Strictly parses a finite float within `[min_val, max_val]`.
+ *
+ * Keeps `*dest` unchanged and logs an error on invalid or out-of-range input.
+ */
+static void parse_clamped_float(const char *key, const char *val,
+                                float min_val, float max_val, float *dest) {
+  char *endptr = NULL;
+  float parsed = strtof(val, &endptr);
+  if (endptr != val && *endptr == '\0' && isfinite(parsed) &&
+      parsed >= min_val && parsed <= max_val) {
+    *dest = parsed;
+  } else {
+    LOGERR("Invalid %s '%s' (expected %.2f..%.2f), keeping default %.2f", key,
+           val, (double)min_val, (double)max_val, (double)*dest);
+  }
 }
 
 /**
@@ -284,6 +307,18 @@ int hems_config_load_yaml(const char *path, hems_config_t *cfg,
             LOGERR("Invalid maxGrid '%s', keeping default %d", val,
                    cfg->max_grid);
           }
+        } else if (!strcmp(current_key, "roundTripEff")) {
+          parse_clamped_float("roundTripEff", val, 0.50f, 1.00f,
+                              &cfg->round_trip_eff);
+        } else if (!strcmp(current_key, "batteryWear")) {
+          parse_clamped_float("batteryWear", val, 0.0f, 200.0f,
+                              &cfg->battery_wear_eur_mwh);
+        } else if (!strcmp(current_key, "cheapBand")) {
+          parse_clamped_float("cheapBand", val, 0.0f, 100.0f,
+                              &cfg->cheap_band_eur_mwh);
+        } else if (!strcmp(current_key, "holdSpread")) {
+          parse_clamped_float("holdSpread", val, 0.0f, 200.0f,
+                              &cfg->hold_spread_eur_mwh);
         } else if (!strcmp(current_key, "PVcount"))
           cfg->pv_count = atoi(val);
         else if (!strcmp(current_key, "history"))

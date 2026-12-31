@@ -24,7 +24,7 @@ The system features an atomic SQLite persistence layer, a native FastCGI control
 
 ## Key Features
 
-* **Model Predictive Control (MPC):** Computes an optimized 48-hour rolling horizon schedule, automatically identifying high-price peak periods and shifting off-peak valley charging loads.
+* **Model Predictive Control (MPC):** Computes an optimized 48-hour rolling horizon schedule, automatically identifying high-price peak periods, gating grid charging by configurable round-trip efficiency (`roundTripEff`) and battery wear (`batteryWear`), allocating valley charging and peak discharging by merit-order price tiers (`cheapBand`, `strict`), and preserving stored energy via off-peak Hold-SoC (`holdSpread`) across multi-valley shifts.
 * **SunSpec Modbus TCP Driver:** Directly communicates with Fronius GEN24 and Symo Hybrid inverters to read DC string telemetry, battery State of Charge (SoC), and write active storage control modes (`StorCtl_Mod`, `OutWRte`, `InWRte`, `RvrtTms`).
 * **Grid Import Protection & Oscillation Guard:** Evaluates real-time grid import (`P_Grid`) every minute and immediately switches from valley or forced grid charging to Hold-SoC (`StorCtl_Mod=OUT`, `OutWRte=0`, `InWRte=0`) when import exceeds `maxGrid` (default `8000 W`). Subtracts live battery charging power (`P_Akku`), enforces a 3-minute cooldown latch persisted in SQLite, and applies hysteresis and power deadbanding to prevent minute-to-minute oscillation.
 * **Atomic Telemetry & Web Dashboard:** Exports telemetry and schedule states into an atomic JavaScript file (`energy_data.js`) every minute, ensuring zero partial reads by the Nginx web server.
@@ -317,6 +317,10 @@ minHourlyRate: -5             # Spot market rate threshold (ct/kWh) below which 
 maxAverageRate: 150.0         # Upper safety cap applied to the calculated window median electricity rate
 maxEnergy: -3000              # Plausibility floor limit for historical household load consumption in Wh (parsed as negative)
 maxGrid: 8000                 # Maximum allowed grid import in Watts during grid/forced charging before switching to Hold-SoC (default: 8000, 0 = disabled)
+roundTripEff: 0.85            # Battery/inverter AC round-trip efficiency (0.50 to 1.00, default: 0.85)
+batteryWear: 25.0             # Battery degradation / cycle cost floor in EUR/MWh (25.0 = 2.5 ct/kWh, 0 = disabled)
+cheapBand: 5.0                # Spot price band in EUR/MWh (5.0 = 0.5 ct/kWh) for tiered merit-order charging/discharging
+holdSpread: 10.0              # Min peak-vs-valley spread in EUR/MWh (10.0 = 1.0 ct/kWh) to hold existing SoC
 
 # ------------------------------------------
 # Historical & Scheduling Parameters
@@ -328,7 +332,7 @@ intervall: 15                 # Sub-hour control loop execution interval in minu
 # Feature Flags (yes, no, auto)
 # ------------------------------------------
 control: yes                  # Master switch for Modbus writes (yes = live control, no = dry-run logging only)
-strict: no                    # Discharging style (yes = strict sell-weighted peak shaving, n = standard proportional)
+strict: no                    # Peak merit-order discharging (yes = strict household-load budget cap, no = available battery capacity headroom)
 export: auto                  # Grid export behavior (y = force export on high SoC, auto = community-managed auto-export)
 dashboard: yes                # Enable atomic JS telemetry exports (energy_data.js) for the web dashboard
 simulation: yes               # Enable multi-peak valley cost-shifting simulation algorithm

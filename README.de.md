@@ -24,7 +24,7 @@ Das System verfügt über eine atomare SQLite-Persistenzschicht, einen nativen F
 
 ## Hauptfunktionen
 
-* **Model Predictive Control (MPC):** Berechnet einen optimierten rollierenden 48-Stunden-Horizont, identifiziert automatisch Hochpreis-Spitzenzeiten und verschiebt Nebenverbrauch-Ladelasten in günstige Talzeiten.
+* **Model Predictive Control (MPC):** Berechnet einen optimierten rollierenden 48-Stunden-Horizont, identifiziert automatisch Hochpreis-Spitzenzeiten, prüft Netzladungen gegen konfigurierbare Wirkungsgrad- (`roundTripEff`) und Batterieverschleiß-Grenzen (`batteryWear`), verteilt Tal-Ladung und Spitzen-Entladung nach Merit-Order-Preisstufen (`cheapBand`, `strict`) und hält gespeicherte Energie bei Multi-Tal-Verschiebungen per Hold-SoC (`holdSpread`) zurück.
 * **SunSpec Modbus TCP Treiber:** Kommuniziert direkt mit Fronius GEN24 und Symo Hybrid Wechselrichtern, um DC-String-Telemetrie, Batterie-Ladezustand (SoC) zu lesen und aktive Speichersteuerungsmodi zu schreiben (`StorCtl_Mod`, `OutWRte`, `InWRte`, `RvrtTms`).
 * **Netzimport-Schutz & Oszillationsschutz:** Bewertet jede Minute den Echtzeit-Netzimport (`P_Grid`) und schaltet sofort von Tal- oder Zwangsladung auf Hold-SoC (`StorCtl_Mod=OUT`, `OutWRte=0`, `InWRte=0`) um, wenn der Import `maxGrid` (Standard `8000 W`) überschreitet. Subtrahiert die Live-Batterieleistung (`P_Akku`), erzwingt eine 3-minütige Sperre (in SQLite persistiert) und wendet Hysterese sowie Leistungs-Totbänder an, um minutengenaue Oszillation zu verhindern.
 * **Atomare Telemetrie & Web-Dashboard:** Exportiert Telemetrie- und Zeitplandaten jede Minute in eine atomare JavaScript-Datei (`energy_data.js`), um partielle Lesezugriffe durch den Nginx-Webserver zu vermeiden.
@@ -317,6 +317,10 @@ minHourlyRate: -5             # Spotmarkt-Schwellenwert (ct/kWh), unter dem Zwan
 maxAverageRate: 150.0         # Oberes Sicherheits-Cap für den berechneten Fenster-Median-Strompreis
 maxEnergy: -3000              # Plausibilitäts-Untergrenze für historischen Hausverbrauch in Wh (als negativ geparst)
 maxGrid: 8000                 # Maximal erlaubter Netzimport in Watt während Netz-/Zwangsladung vor Umschaltung auf Hold-SoC (Standard: 8000, 0 = deaktiviert)
+roundTripEff: 0.85            # AC-Wirkungsgrad von Batterie/Wechselrichter (0,50 bis 1,00, Standard: 0.85)
+batteryWear: 25.0             # Batterieverschleiß- / Zykluskosten-Untergrenze in EUR/MWh (25.0 = 2,5 ct/kWh, 0 = deaktiviert)
+cheapBand: 5.0                # Spotpreis-Band in EUR/MWh (5.0 = 0,5 ct/kWh) für Merit-Order-Stufenladung und -entladung
+holdSpread: 10.0              # Mindest-Preisdifferenz Spitze vs. Tal in EUR/MWh (10.0 = 1,0 ct/kWh) für Hold-SoC
 
 # ------------------------------------------
 # Historische & Planungsparameter
@@ -328,7 +332,7 @@ intervall: 15                 # Sub-stündliches Kontrollschleifen-Intervall in 
 # Feature Flags (yes, no, auto)
 # ------------------------------------------
 control: yes                  # Hauptschalter für Modbus-Schreibzugriffe (yes = Live-Steuerung, no = nur Dry-Run-Logging)
-strict: no                    # Entladestil (yes = strenger verkaufsgewichteter Spitzenabbau, no = Standard proportional)
+strict: no                    # Merit-Order-Spitzenentladung (yes = striktes Hauslast-Budget, no = verfügbare Batteriekapazitäts-Reserve)
 export: auto                  # Netzeinspeiseverhalten (y = erzwinge Export bei hohem SoC, auto = Community-gesteuert)
 dashboard: yes                # Atomare JS-Telemetrie-Exporte (energy_data.js) für das Web-Dashboard aktivieren
 simulation: yes               # Multi-Peak-Tal-Kostenverschiebungs-Simulationsalgorithmus aktivieren

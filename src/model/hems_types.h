@@ -82,6 +82,10 @@ typedef struct {
       max_energy; /**< Plausibility floor for historical load [Wh, negative] */
   int32_t max_grid;     /**< Maximum Grid import on forced loading [W, positive,
                            0=off] */
+  float round_trip_eff;       /* AC/hybrid round-trip efficiency (0.50..1.00) */
+  float battery_wear_eur_mwh; /* Cycle degradation cost [EUR/MWh] (>= 0.0) */
+  float cheap_band_eur_mwh;   /* Flat-power charging band [EUR/MWh] (>= 0.0) */
+  float hold_spread_eur_mwh;  /* Min peak-valley spread [EUR/MWh] for Hold-SoC */
   int32_t history;      /**< Number of historical weeks to average (1..16) */
   int32_t interval_min; /**< Control loop sub-hour interval [min] (0, 5, 10, 15,
                            20, 30) */
