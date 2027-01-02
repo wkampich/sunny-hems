@@ -1764,9 +1764,12 @@ int optimizer_compute_schedule(hems_state_t *state,
               }
             }
 
+            /* Pass only valley PV surplus as free energy so existing SoC
+             * reserved for split peaks does not mask profitable overnight
+             * arbitrage during full-horizon rebuilds. */
             required_charge_wh = compute_marginal_arbitrage_wh(
                 v_cands, v_count, p_cands, p_count,
-                bat_netto + valley_net_surplus, empty_wh, round_trip_eff,
+                valley_net_surplus, empty_wh, round_trip_eff,
                 battery_wear, charge_slots, &count, &cur_slot_profitable);
           } else {
             /* No upcoming peak in horizon: fall back to deficit-based charge */
