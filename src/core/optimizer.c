@@ -1473,7 +1473,116 @@ int optimizer_compute_schedule(hems_state_t *state,
 
     if (pd.is_peak) {
       /* ==================== PEAK PERIOD DISPATCH ==================== */
-      cur_demand = HEMS_DEMAND_OVERHEAD * (rem_prod + rem_cons - ac_cons);
+      /* Build merit-order discharge candidates across the active peak and any
+       * subsequent peaks that cannot be profitably recharged from the grid in
+       * the intervening valley (e.g. split morning/evening peaks). */
+      discharge_slot_cand_t d_cands[HEMS_BUFFER_SIZE];
+      size_t d_count = 0;
+      float ext_rem_cons = rem_cons;
+      float ext_rem_prod = rem_prod;
+      float ext_valley_pv_wh = 0.0f;
+
+      for (int32_t p_off = off;
+           p_off < pd.end_offset && d_count < HEMS_BUFFER_SIZE; p_off++) {
+        const hems_slot_t *ps = get_slot_at_offset(state, base_epoch, p_off);
+        if (!ps) {
+          continue;
+        }
+        float prod_p = (p_off == off) ? slot_weighted_prod
+                                      : (ps->produce * weight_ratio);
+        float net_p = ps->consume + prod_p;
+        float def_w = (net_p < 0.0f) ? (-net_p) : 0.0f;
+        if (def_w > (float)max_discharge) {
+          def_w = (float)max_discharge;
+        }
+        float hrs_p = (p_off == off) ? rem_hour_frac : 1.0f;
+        if (hrs_p < (1.0f / 60.0f)) {
+          hrs_p = 1.0f / 60.0f;
+        } else if (hrs_p > 1.0f) {
+          hrs_p = 1.0f;
+        }
+
+        d_cands[d_count].orig_order = (size_t)(p_off - off);
+        d_cands[d_count].rate = ps->rate;
+        d_cands[d_count].deficit_w = def_w;
+        d_cands[d_count].hours = hrs_p;
+        d_cands[d_count].need_wh = def_w * hrs_p;
+        d_count++;
+      }
+
+      int32_t prev_peak_end = pd.end_offset;
+      for (size_t pk_i = 0;
+           pk_i < state->peak_count && d_count < HEMS_BUFFER_SIZE; pk_i++) {
+        const hems_peak_period_t *pk = &state->peaks[pk_i];
+        if (pk->end_offset <= 0 || pk->start_offset < prev_peak_end) {
+          continue;
+        }
+
+        /* Inspect intervening valley `[prev_peak_end, pk->start_offset)` */
+        float valley_min_rate = FLT_MAX;
+        float valley_pv_surplus = 0.0f;
+        for (int32_t v_off = prev_peak_end; v_off < pk->start_offset; v_off++) {
+          const hems_slot_t *vs = get_slot_at_offset(state, base_epoch, v_off);
+          if (!vs) {
+            continue;
+          }
+          if (vs->rate < valley_min_rate) {
+            valley_min_rate = vs->rate;
+          }
+          float net_v = (vs->produce * weight_ratio) + vs->consume;
+          if (net_v > 0.0f) {
+            valley_pv_surplus += net_v;
+          }
+        }
+
+        /* Find highest rate in upcoming peak `pk` */
+        float next_pk_max_rate = -FLT_MAX;
+        for (int32_t p_off = pk->start_offset; p_off < pk->end_offset;
+             p_off++) {
+          const hems_slot_t *ps = get_slot_at_offset(state, base_epoch, p_off);
+          if (ps && ps->rate > next_pk_max_rate) {
+            next_pk_max_rate = ps->rate;
+          }
+        }
+
+        /* Stop extending if the intervening valley allows profitable grid
+         * recharging for the next peak */
+        if (valley_min_rate < FLT_MAX && next_pk_max_rate > -FLT_MAX &&
+            valley_min_rate <
+                ((next_pk_max_rate - battery_wear) * round_trip_eff)) {
+          break;
+        }
+
+        ext_valley_pv_wh += valley_pv_surplus;
+
+        for (int32_t p_off = pk->start_offset;
+             p_off < pk->end_offset && d_count < HEMS_BUFFER_SIZE; p_off++) {
+          const hems_slot_t *ps = get_slot_at_offset(state, base_epoch, p_off);
+          if (!ps) {
+            continue;
+          }
+          float prod_p = ps->produce * weight_ratio;
+          float net_p = ps->consume + prod_p;
+          ext_rem_cons += ps->consume;
+          ext_rem_prod += prod_p;
+          float def_w = (net_p < 0.0f) ? (-net_p) : 0.0f;
+          if (def_w > (float)max_discharge) {
+            def_w = (float)max_discharge;
+          }
+
+          d_cands[d_count].orig_order = (size_t)(p_off - off);
+          d_cands[d_count].rate = ps->rate;
+          d_cands[d_count].deficit_w = def_w;
+          d_cands[d_count].hours = 1.0f;
+          d_cands[d_count].need_wh = def_w;
+          d_count++;
+        }
+
+        prev_peak_end = pk->end_offset;
+      }
+
+      cur_demand = HEMS_DEMAND_OVERHEAD *
+                   (ext_rem_prod + ext_rem_cons + ext_valley_pv_wh - ac_cons);
       if (cur_demand > 0.0f) {
         cur_demand = 0.0f;
       }
@@ -1482,41 +1591,11 @@ int optimizer_compute_schedule(hems_state_t *state,
         disp.out_w_rte = 0;
         disp.stor_ctl_mod = HEMS_CTL_MODE_AUTO;
       } else {
-        discharge_slot_cand_t d_cands[HEMS_BUFFER_SIZE];
-        size_t d_count = 0;
-
-        for (int32_t p_off = off;
-             p_off < pd.end_offset && d_count < HEMS_BUFFER_SIZE; p_off++) {
-          const hems_slot_t *ps = get_slot_at_offset(state, base_epoch, p_off);
-          if (!ps) {
-            continue;
-          }
-          float prod_p = (p_off == off) ? slot_weighted_prod
-                                        : (ps->produce * weight_ratio);
-          float net_p = ps->consume + prod_p;
-          float def_w = (net_p < 0.0f) ? (-net_p) : 0.0f;
-          if (def_w > (float)max_discharge) {
-            def_w = (float)max_discharge;
-          }
-          float hrs_p = (p_off == off) ? rem_hour_frac : 1.0f;
-          if (hrs_p < (1.0f / 60.0f)) {
-            hrs_p = 1.0f / 60.0f;
-          } else if (hrs_p > 1.0f) {
-            hrs_p = 1.0f;
-          }
-
-          d_cands[d_count].orig_order = (size_t)(p_off - off);
-          d_cands[d_count].rate = ps->rate;
-          d_cands[d_count].deficit_w = def_w;
-          d_cands[d_count].hours = hrs_p;
-          d_cands[d_count].need_wh = def_w * hrs_p;
-          d_count++;
-        }
-
+        float avail_dis_wh = fminf(max_cap_wh, bat_netto + ext_valley_pv_wh);
         int16_t target_out_w = 0;
         if (distribute_discharge_by_cost(
-                d_cands, d_count, bat_netto, (float)max_discharge, cheap_band,
-                cfg->strict_discharging, &target_out_w)) {
+                d_cands, d_count, avail_dis_wh, (float)max_discharge,
+                cheap_band, cfg->strict_discharging, &target_out_w)) {
           disp.out_w_rte = target_out_w;
           disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
           strncpy(disp.mode_reason,
