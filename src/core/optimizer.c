@@ -9,7 +9,15 @@
  * @date    2026-11-11
  *
  * @file optimizer.c
- * @brief Implementation of HEMS predictive math and battery dispatch control.
+ * @brief Implementation of HEMS predictive math and rolling-horizon MPC
+ *        battery dispatch control.
+ *
+ * Schedules battery charging, discharging, and Hold-SoC across the contiguous
+ * rolling epoch horizon (crossing midnight without calendar-day splits) via a
+ * zero-allocation exact Min-Cost Flow (MCF) solver, followed by SoC-feasible
+ * flat-power valley spreading, discharge tier smoothing, and real-time safety
+ * guards (max-grid hysteresis, 15-minute average demand shaving, and DHW
+ * pre-heating).
  */
 
 #include "optimizer.h"
@@ -25,7 +33,8 @@
 
 #ifndef HEMS_BATTERY_WEAR_EUR_MWH
 #define HEMS_BATTERY_WEAR_EUR_MWH                                              \
-  25.0f /* Degradation / cycle cost in EUR/MWh (25.0 = 2.5 ct/kWh) */
+  5.0f /* Marginal LFP cycle wear in EUR/MWh (5.0 = 0.5 ct/kWh; RTE loss is    \
+          modeled separately via round_trip_eff) */
 #endif
 
 #ifndef HEMS_CHEAP_BAND_EUR_MWH
@@ -757,407 +766,517 @@ static bool find_active_or_next_peak(const hems_state_t *state,
   return false;
 }
 
-/**
- * @brief Candidate slot descriptor used for merit-order (cheapest-first)
- * grid-charging allocation.
- */
-typedef struct {
-  size_t slot_idx; /**< Ring buffer index (`0..HEMS_BUFFER_SIZE - 1`). */
-  size_t
-      orig_order; /**< Chronological position for deterministic tie-breaking. */
-  float rate;  /**< Raw spot price [EUR/MWh] for cross-midnight comparison. */
-  float hours; /**< Effective duration [h] (`rem_hour_frac` for slot 0, `1.0f`
-                  otherwise). */
-} charge_slot_cand_t;
+/* ========================================================================== *
+ * Rolling-Horizon Exact Min-Cost Flow MPC Solver                             *
+ * ========================================================================== */
 
 /**
- * @brief `qsort()` comparator ordering `charge_slot_cand_t` by raw spot price
- * ascending, breaking ties chronologically.
+ * @brief `qsort()` comparator ordering `mpc_slot_order_t` entries by raw spot
+ *        price ascending, breaking ties chronologically by slot index.
+ *
+ * @param a Pointer to first `mpc_slot_order_t`.
+ * @param b Pointer to second `mpc_slot_order_t`.
+ * @return `-1` if `a < b`, `+1` if `a > b`, `0` if equal.
  */
-static int compare_charge_cands(const void *a, const void *b) {
-  const charge_slot_cand_t *ca = (const charge_slot_cand_t *)a;
-  const charge_slot_cand_t *cb = (const charge_slot_cand_t *)b;
-  if (ca->rate < cb->rate)
+static int compare_mpc_slot_order_asc(const void *a, const void *b) {
+  const mpc_slot_order_t *sa = (const mpc_slot_order_t *)a;
+  const mpc_slot_order_t *sb = (const mpc_slot_order_t *)b;
+  if (sa->rate < sb->rate)
     return -1;
-  if (ca->rate > cb->rate)
+  if (sa->rate > sb->rate)
     return 1;
-  /* Tie-break: prefer earlier slot */
-  if (ca->orig_order < cb->orig_order)
+  if (sa->idx < sb->idx)
     return -1;
-  if (ca->orig_order > cb->orig_order)
+  if (sa->idx > sb->idx)
     return 1;
   return 0;
 }
 
 /**
- * @brief Distributes a total required charge (in Wh) across target off-peak
- * slots using tiered flat-power merit-order allocation.
+ * @brief Initializes a static-allocation Min-Cost Flow residual graph.
  *
- * Sorts `charge_slots` by raw spot price (`slot->rate`) ascending so
- * pre-midnight and post-midnight hours are compared directly without per-day
- * normalization bias. Groups slots within `HEMS_CHEAP_BAND_EUR_MWH` of the
- * tier minimum and distributes charge at a flat power across the tier to avoid
- * high grid peak power, spilling to the next tier only if `max_charge_w` is
- * reached.
- *
- * @param state            The active HEMS state containing the ring buffer.
- * @param charge_slots     Array of slot indices (`0..47`) targeted for
- * charging.
- * @param count            Number of valid indices in `charge_slots`.
- * @param total_req_wh     Total energy required to charge (positive Wh).
- * @param max_charge_w     Maximum allowed charging power of the inverter (W).
- * @param first_slot_hours Remaining duration (in hours) of `charge_slots[0]`
- *                         (`rem_hour_frac`).
+ * @param g         Graph structure to reset.
+ * @param num_nodes Number of active vertices (`<= MPC_MAX_NODES`).
  */
-static void distribute_charge_by_cost(hems_state_t *state,
-                                      const size_t charge_slots[], size_t count,
-                                      float total_req_wh, float max_charge_w,
-                                      float first_slot_hours,
-                                      float cheap_band_eur_mwh) {
-  if (count == 0 || total_req_wh <= 0.0f || max_charge_w <= 0.0f) {
+static void mpc_graph_init(mpc_graph_t *g, int num_nodes) {
+  g->edge_count = 0;
+  for (int i = 0; i < num_nodes; i++) {
+    g->head[i] = -1;
+  }
+}
+
+/**
+ * @brief Inserts a directed forward edge `(u -> v)` and its paired
+ *        zero-capacity reverse residual edge `(v -> u)` at `fwd ^ 1`.
+ *
+ * @param g    Target flow graph.
+ * @param u    Source vertex index.
+ * @param v    Destination vertex index.
+ * @param cap  Forward capacity [Wh].
+ * @param cost Unit flow cost [EUR/MWh] (reverse edge receives `-cost`).
+ * @return Index of the forward edge in `g->edges[]`, or `-1` if the static
+ *         edge pool (`MPC_MAX_EDGES`) would overflow.
+ */
+static int mpc_add_edge(mpc_graph_t *g, int u, int v, float cap, float cost) {
+  if (g->edge_count + 2 > MPC_MAX_EDGES) {
+    return -1;
+  }
+  int fwd = g->edge_count++;
+  g->edges[fwd].to = v;
+  g->edges[fwd].next = g->head[u];
+  g->edges[fwd].cap = cap;
+  g->edges[fwd].orig_cap = cap;
+  g->edges[fwd].cost = cost;
+  g->head[u] = fwd;
+
+  int rev = g->edge_count++;
+  g->edges[rev].to = u;
+  g->edges[rev].next = g->head[v];
+  g->edges[rev].cap = 0.0f;
+  g->edges[rev].orig_cap = 0.0f;
+  g->edges[rev].cost = -cost;
+  g->head[v] = rev;
+
+  return fwd;
+}
+
+/**
+ * @brief Forward-simulates the physical battery state-of-charge trajectory.
+ *
+ * Clamps energy to `[0, max_cap_wh]` at every hourly boundary so excess PV
+ * beyond battery capacity is treated as grid export (spill).
+ *
+ * @param n          Number of horizon slots (`0 .. HEMS_BUFFER_SIZE`).
+ * @param e0         Initial usable battery energy at slot 0 [Wh].
+ * @param max_cap_wh Usable battery capacity above `min_soc` [Wh].
+ * @param surplus_wh Per-slot net PV surplus array [Wh, >= 0].
+ * @param chg_wh     Per-slot planned grid-charge energy array [Wh, >= 0].
+ * @param dis_wh     Per-slot planned battery discharge energy array [Wh, >= 0].
+ * @param out_soc    Output SoC boundary array of length `n + 1` [Wh].
+ */
+static void mpc_sim_soc(int32_t n, float e0, float max_cap_wh,
+                        const float surplus_wh[], const float chg_wh[],
+                        const float dis_wh[], float out_soc[]) {
+  float e = e0;
+  if (e < 0.0f) {
+    e = 0.0f;
+  } else if (e > max_cap_wh) {
+    e = max_cap_wh;
+  }
+  out_soc[0] = e;
+
+  for (int32_t t = 0; t < n; t++) {
+    e = out_soc[t] + surplus_wh[t] + chg_wh[t] - dis_wh[t];
+    if (e < 0.0f) {
+      e = 0.0f;
+    } else if (e > max_cap_wh) {
+      e = max_cap_wh;
+    }
+    out_soc[t + 1] = e;
+  }
+}
+
+/**
+ * @brief Solves the global minimum-cost battery schedule across the full
+ *        rolling epoch horizon `[0, plan->count)`.
+ *
+ * Executes three deterministic passes with zero heap allocation:
+ *  1. **Exact Min-Cost Flow (SPFA Successive Shortest Augmenting Path):**
+ *     Models initial SoC (`e0`) and PV surplus at cost `0`, grid charging at
+ *     marginal cost `max(0.01, rate / rte + wear)`, battery carry-over edges
+ *     `t -> t + 1` capped at `max_cap_wh` with tie-breaker cost
+ *     `MPC_CARRY_EPS_EUR_MWH`, and discharging at value `-rate`. No synthetic
+ *     terminal salvage edge is added, so Hold-SoC is only triggered by real,
+ *     observed future slots inside the horizon (negative spot prices still
+ *     never discharge because `-rate[t] >= 0`).
+ *  2. **SoC-Feasible Flat-Power Valley Spreading:**
+ *     Distributes total grid-charge energy inside each non-discharging valley
+ *     evenly across all profitable slots within `cheap_band` of the tier
+ *     minimum, committing the spread only if `mpc_sim_soc()` confirms identical
+ *     end-of-valley SoC (no extra PV spill).
+ *  3. **Merit-Preserving Discharge Tier Smoothing:**
+ *     Pulls forward discharge energy from the cheapest eligible future slot
+ *     whose spot price exceeds the current slot by at most
+ *     `min(cheap_band, hold_spread)`, preventing Hold-SoC chatter for tiny
+ *     spreads while preserving the highest-priced peak hours.
+ *
+ * @param plan            In/out horizon plan; caller populates `count`,
+ *                        `hours`, `rate`, `pv_w`, `cons_w`; solver populates
+ *                        `surplus_wh`, `deficit_wh`, `chg_cap_wh`,
+ *                        `dis_cap_wh`, `chg_wh`, `dis_wh`, and `soc_wh`.
+ * @param e0              Current usable battery energy above `min_soc` [Wh].
+ * @param max_cap_wh      Usable battery capacity above `min_soc` [Wh].
+ * @param max_charge_w    Inverter maximum charging power [W].
+ * @param max_discharge_w Inverter maximum discharging power [W].
+ * @param rte             Round-trip efficiency (`0.50 .. 1.00`).
+ * @param wear            Battery cycle degradation cost [EUR/MWh].
+ * @param cheap_band      Price band [EUR/MWh] for flat valley charge spreading.
+ * @param hold_spread     Max price bump [EUR/MWh] smoothed before Hold-SoC.
+ */
+static void mpc_solve_horizon(mpc_plan_t *plan, float e0, float max_cap_wh,
+                              float max_charge_w, float max_discharge_w,
+                              float rte, float wear, float cheap_band,
+                              float hold_spread) {
+  int32_t n = plan->count;
+  if (n <= 0 || n > HEMS_BUFFER_SIZE) {
     return;
   }
 
-  if (first_slot_hours <= 0.05f || first_slot_hours > 1.0f) {
-    first_slot_hours = 1.0f;
-  }
-  if (count > HEMS_BUFFER_SIZE) {
-    count = HEMS_BUFFER_SIZE;
-  }
-
-  charge_slot_cand_t cands[HEMS_BUFFER_SIZE];
-  for (size_t i = 0; i < count; i++) {
-    size_t idx = charge_slots[i];
-    cands[i].slot_idx = idx;
-    cands[i].orig_order = i;
-    cands[i].rate = state->ring[idx].rate;
-    cands[i].hours = (i == 0) ? first_slot_hours : 1.0f;
+  for (int32_t t = 0; t < n; t++) {
+    float net_wh = (plan->pv_w[t] + plan->cons_w[t]) * plan->hours[t];
+    plan->surplus_wh[t] = (net_wh > 0.0f) ? net_wh : 0.0f;
+    plan->deficit_wh[t] = (net_wh < 0.0f) ? (-net_wh) : 0.0f;
+    plan->chg_cap_wh[t] = max_charge_w * plan->hours[t];
+    plan->dis_cap_wh[t] =
+        fminf(plan->deficit_wh[t], max_discharge_w * plan->hours[t]);
+    plan->chg_wh[t] = 0.0f;
+    plan->dis_wh[t] = 0.0f;
   }
 
-  /* Sort strictly by raw spot price (EUR/MWh) ascending across midnight */
-  qsort(cands, count, sizeof(charge_slot_cand_t), compare_charge_cands);
+  /* Pass 1: Exact Min-Cost Flow via Successive Shortest Augmenting Path.
+   * No synthetic end-of-horizon salvage edge: Hold-SoC is only ever justified
+   * by real observed future slots inside [0, n). */
+  int src = (int)n + 1;
+  int sink = (int)n + 2;
+  int num_nodes = (int)n + 3;
 
-  float remaining_wh = total_req_wh;
-  size_t i = 0;
+  mpc_graph_t g;
+  mpc_graph_init(&g, num_nodes);
 
-  while (i < count) {
-    if (remaining_wh <= 0.5f) {
-      size_t idx = cands[i].slot_idx;
-      hems_dispatch_t *d = &state->schedule[idx];
-      d->out_w_rte = 0;
-      d->stor_ctl_mod = HEMS_CTL_MODE_AUTO;
-      i++;
-      continue;
-    }
+  int chg_edge[HEMS_BUFFER_SIZE];
+  int dis_edge[HEMS_BUFFER_SIZE];
 
-    /* Group consecutive cheap slots within HEMS_CHEAP_BAND_EUR_MWH */
-    float tier_max_rate = cands[i].rate + cheap_band_eur_mwh;
-    size_t tier_end = i + 1;
-    float tier_hours = cands[i].hours;
-
-    while (tier_end < count && cands[tier_end].rate <= tier_max_rate) {
-      tier_hours += cands[tier_end].hours;
-      tier_end++;
-    }
-
-    /* Constant flat power across all slots in this cheap tier */
-    float tier_cap_wh = max_charge_w * tier_hours;
-    float tier_alloc_wh = fminf(remaining_wh, tier_cap_wh);
-    float target_w = (tier_hours > 0.0f) ? (tier_alloc_wh / tier_hours) : 0.0f;
-    if (target_w > max_charge_w) {
-      target_w = max_charge_w;
-    }
-
-    for (size_t k = i; k < tier_end; k++) {
-      size_t idx = cands[k].slot_idx;
-      hems_dispatch_t *d = &state->schedule[idx];
-      d->out_w_rte = (int16_t)(-lroundf(target_w));
-      clamp_charge_power(&d->out_w_rte, (int32_t)max_charge_w);
-      d->stor_ctl_mod = HEMS_CTL_MODE_OUT;
-    }
-
-    remaining_wh -= tier_alloc_wh;
-    i = tier_end;
-  }
-}
-
-static int compare_arb_peaks_desc(const void *a, const void *b) {
-  const arb_peak_slot_t *pa = (const arb_peak_slot_t *)a;
-  const arb_peak_slot_t *pb = (const arb_peak_slot_t *)b;
-  if (pa->rate > pb->rate)
-    return -1;
-  if (pa->rate < pb->rate)
-    return 1;
-  return 0;
-}
-
-static int compare_arb_valleys_asc(const void *a, const void *b) {
-  const arb_valley_slot_t *va = (const arb_valley_slot_t *)a;
-  const arb_valley_slot_t *vb = (const arb_valley_slot_t *)b;
-  if (va->rate < vb->rate)
-    return -1;
-  if (va->rate > vb->rate)
-    return 1;
-  if (va->orig_order < vb->orig_order)
-    return -1;
-  if (va->orig_order > vb->orig_order)
-    return 1;
-  return 0;
-}
-
-/**
- * @brief Appends net-deficit peak slots in `[start_off, end_off)` scaled by
- * `scale` (e.g. `1.0f` for primary peak, `0.75f`/`0.25f` for shifted peaks).
- */
-static void append_arb_peak_range(const hems_state_t *state, time_t base_epoch,
-                                  int32_t start_off, int32_t end_off,
-                                  float weight_ratio, float scale,
-                                  arb_peak_slot_t peaks[],
-                                  size_t *inout_count) {
-  if (!state || !peaks || !inout_count || scale <= 0.0f) {
-    return;
-  }
-  for (int32_t p_off = start_off;
-       p_off < end_off && *inout_count < HEMS_BUFFER_SIZE; p_off++) {
-    const hems_slot_t *ps = get_slot_at_offset(state, base_epoch, p_off);
-    if (!ps) {
-      continue;
-    }
-    float net_p = ps->consume + (ps->produce * weight_ratio);
-    if (net_p < -0.5f) {
-      peaks[*inout_count].rate = ps->rate;
-      peaks[*inout_count].need_wh = (-net_p) * scale;
-      (*inout_count)++;
-    }
-  }
-}
-
-/**
- * @brief Computes exact marginal merit-order valley charging demand [Wh].
- *
- * 1. Sorts target peak slices descending by spot price and subtracts free /
- *    existing energy (`avail_wh = bat_netto + valley_net_surplus`) from the
- *    highest-priced peak hours first (matching
- * `distribute_discharge_by_cost()`).
- * 2. Sorts valley slots ascending by spot price and two-pointer matches
- *    cheapest valley capacity against the highest-priced uncovered peak slices
- *    while `valley.rate < (peak.rate - battery_wear) * round_trip_eff`.
- *
- * @return Profitable energy to charge from grid [Wh], capped to `empty_wh`.
- */
-static float compute_marginal_arbitrage_wh(
-    arb_valley_slot_t valleys[], size_t v_count, arb_peak_slot_t peaks[],
-    size_t p_count, float avail_wh, float empty_wh, float round_trip_eff,
-    float battery_wear, size_t out_charge_slots[], size_t *out_slot_count,
-    bool *out_cur_slot_profitable) {
-  *out_slot_count = 0;
-  *out_cur_slot_profitable = false;
-
-  if (v_count == 0 || p_count == 0 || empty_wh <= 0.5f) {
-    return 0.0f;
+  float init_e = fminf(fmaxf(e0, 0.0f), max_cap_wh);
+  if (init_e > 0.5f) {
+    (void)mpc_add_edge(&g, src, 0, init_e, 0.0f);
   }
 
-  qsort(peaks, p_count, sizeof(arb_peak_slot_t), compare_arb_peaks_desc);
-  qsort(valleys, v_count, sizeof(arb_valley_slot_t), compare_arb_valleys_asc);
+  for (int32_t t = 0; t < n; t++) {
+    chg_edge[t] = -1;
+    dis_edge[t] = -1;
 
-  /* Existing SoC + valley PV surplus covers the priciest peak hours first */
-  float rem_avail = (avail_wh > 0.0f) ? avail_wh : 0.0f;
-  size_t p_idx = 0;
-  while (p_idx < p_count && rem_avail > 0.5f) {
-    float used = fminf(rem_avail, peaks[p_idx].need_wh);
-    peaks[p_idx].need_wh -= used;
-    rem_avail -= used;
-    if (peaks[p_idx].need_wh <= 0.5f) {
-      p_idx++;
+    if (plan->surplus_wh[t] > 0.5f) {
+      (void)mpc_add_edge(&g, src, (int)t, plan->surplus_wh[t], 0.0f);
     }
+    if (plan->chg_cap_wh[t] > 0.5f) {
+      /* Keep grid-charge edge strictly > 0 so existing SoC and free PV (0.0)
+       * always take precedence even during negative spot prices. */
+      float edge_cost = fmaxf(0.01f, (plan->rate[t] / rte) + wear);
+      chg_edge[t] =
+          mpc_add_edge(&g, src, (int)t, plan->chg_cap_wh[t], edge_cost);
+    }
+    if (plan->dis_cap_wh[t] > 0.5f) {
+      dis_edge[t] =
+          mpc_add_edge(&g, (int)t, sink, plan->dis_cap_wh[t], -plan->rate[t]);
+    }
+    (void)mpc_add_edge(&g, (int)t, (int)t + 1, max_cap_wh,
+                       MPC_CARRY_EPS_EUR_MWH);
   }
 
-  /* Two-pointer match: cheapest valley vs. priciest uncovered peak */
-  float total_req_wh = 0.0f;
-  float marginal_rate_cap = -FLT_MAX;
-  size_t v_idx = 0;
+  for (int iter = 0; iter < MPC_MAX_SSP_ITERS; iter++) {
+    float dist[MPC_MAX_NODES];
+    int parent_u[MPC_MAX_NODES];
+    int parent_e[MPC_MAX_NODES];
+    bool in_q[MPC_MAX_NODES];
+    int queue[MPC_MAX_NODES + 1];
+    int q_cap = MPC_MAX_NODES + 1;
 
-  while (v_idx < v_count && p_idx < p_count &&
-         total_req_wh < (empty_wh - 0.5f)) {
-    float max_prof_rate = (peaks[p_idx].rate - battery_wear) * round_trip_eff;
-    if (valleys[v_idx].rate >= max_prof_rate) {
-      break;
+    for (int i = 0; i < num_nodes; i++) {
+      dist[i] = FLT_MAX;
+      parent_u[i] = -1;
+      parent_e[i] = -1;
+      in_q[i] = false;
     }
 
-    float rem_room = empty_wh - total_req_wh;
-    float matched =
-        fminf(valleys[v_idx].cap_wh, fminf(peaks[p_idx].need_wh, rem_room));
-    if (matched <= 0.0f) {
-      break;
-    }
+    int q_head = 0;
+    int q_tail = 0;
+    dist[src] = 0.0f;
+    queue[q_tail++] = src;
+    in_q[src] = true;
 
-    total_req_wh += matched;
-    marginal_rate_cap = max_prof_rate;
-    valleys[v_idx].cap_wh -= matched;
-    peaks[p_idx].need_wh -= matched;
+    while (q_head != q_tail) {
+      int u = queue[q_head];
+      q_head = (q_head + 1) % q_cap;
+      in_q[u] = false;
 
-    if (valleys[v_idx].cap_wh <= 0.5f) {
-      v_idx++;
-    }
-    if (peaks[p_idx].need_wh <= 0.5f) {
-      p_idx++;
-    }
-  }
-
-  /* Pass all profitable valley slots to distribute_charge_by_cost() so it can
-   * flatten charge power across the full cheapBand instead of concentrating
-   * into a single hour. */
-  if (total_req_wh > 0.5f) {
-    for (size_t i = 0; i < v_count; i++) {
-      if (valleys[i].rate < marginal_rate_cap) {
-        out_charge_slots[(*out_slot_count)++] = valleys[i].slot_idx;
-        if (valleys[i].orig_order == 0) {
-          *out_cur_slot_profitable = true;
-        }
-      }
-    }
-  }
-
-  return total_req_wh;
-}
-
-/**
- * @brief Candidate slot descriptor used for merit-order (most-expensive-first)
- * peak discharging allocation.
- */
-typedef struct {
-  size_t
-      orig_order; /**< Chronological offset from active slot (`0` = current). */
-  float rate;     /**< Raw spot price [EUR/MWh] for descending ranking. */
-  float deficit_w; /**< Predicted net household deficit capped to max_discharge
-                      [W]. */
-  float hours; /**< Effective slot duration [h] (`rem_hour_frac` for slot 0). */
-  float need_wh; /**< Predicted net deficit energy `deficit_w * hours` [Wh]. */
-} discharge_slot_cand_t;
-
-/**
- * @brief `qsort()` comparator ordering `discharge_slot_cand_t` by raw spot
- * price descending, breaking ties chronologically.
- */
-static int compare_discharge_cands(const void *a, const void *b) {
-  const discharge_slot_cand_t *da = (const discharge_slot_cand_t *)a;
-  const discharge_slot_cand_t *db = (const discharge_slot_cand_t *)b;
-  if (da->rate > db->rate)
-    return -1;
-  if (da->rate < db->rate)
-    return 1;
-  /* Tie-break: prefer earlier slot */
-  if (da->orig_order < db->orig_order)
-    return -1;
-  if (da->orig_order > db->orig_order)
-    return 1;
-  return 0;
-}
-
-/**
- * @brief Computes merit-order peak discharge power for the active slot
- * (`orig_order == 0`) across remaining peak slots.
- *
- * Sorts `cands` descending by spot price and groups tiers within
- * `band_eur_mwh`, budgeting against each slot's predicted household deficit so
- * energy is not stranded in low-load hours:
- *  - Unfunded shoulder tiers (`remaining_wh <= 0.5f`): returns Hold-SoC (`0 W`,
- *    `HEMS_CTL_MODE_OUT`).
- *  - Marginal tier (`0 < remaining_wh < tier_need_wh`): scales proportionally
- *    (`deficit_w * remaining_wh / tier_need_wh`).
- *  - Fully funded tiers (`remaining_wh >= tier_need_wh`):
- *      * `strict == true`: caps strictly to predicted household deficit.
- *      * `strict == false`: allows live battery capacity headroom while
- *        reserving predicted need of all strictly pricier future peak slots.
- *
- * @return true to apply `HEMS_CTL_MODE_OUT` with `*out_w_rte`, false for AUTO.
- */
-static bool distribute_discharge_by_cost(discharge_slot_cand_t cands[],
-                                         size_t count, float avail_bat_wh,
-                                         float max_discharge_w,
-                                         float band_eur_mwh, bool strict,
-                                         int16_t *out_w_rte) {
-  *out_w_rte = 0;
-  if (count == 0 || avail_bat_wh <= 0.5f || max_discharge_w <= 0.0f) {
-    return false;
-  }
-
-  qsort(cands, count, sizeof(discharge_slot_cand_t), compare_discharge_cands);
-
-  float remaining_wh = avail_bat_wh;
-  size_t i = 0;
-
-  while (i < count) {
-    float tier_min_rate = cands[i].rate - band_eur_mwh;
-    size_t tier_end = i + 1;
-    float tier_need_wh = cands[i].need_wh;
-    bool has_cur = (cands[i].orig_order == 0);
-    size_t cur_pos = i;
-
-    while (tier_end < count && cands[tier_end].rate >= tier_min_rate) {
-      tier_need_wh += cands[tier_end].need_wh;
-      if (cands[tier_end].orig_order == 0) {
-        has_cur = true;
-        cur_pos = tier_end;
-      }
-      tier_end++;
-    }
-
-    if (has_cur) {
-      if (remaining_wh <= 0.5f) {
-        /* Unfunded cheaper peak shoulder: Hold SoC for pricier hours */
-        *out_w_rte = 0;
-        return true;
-      }
-
-      float target_w = 0.0f;
-      if (remaining_wh >= tier_need_wh) {
-        if (strict) {
-          target_w = cands[cur_pos].deficit_w;
-        } else {
-          float headroom_wh = remaining_wh;
-          for (size_t k = i; k < tier_end; k++) {
-            if (cands[k].orig_order > 0 &&
-                cands[k].rate > cands[cur_pos].rate) {
-              headroom_wh -= cands[k].need_wh;
+      float du = dist[u];
+      for (int e = g.head[u]; e != -1; e = g.edges[e].next) {
+        if (g.edges[e].cap > 1e-3f) {
+          int v = g.edges[e].to;
+          float nd = du + g.edges[e].cost;
+          if (nd < dist[v] - 1e-5f) {
+            dist[v] = nd;
+            parent_u[v] = u;
+            parent_e[v] = e;
+            if (!in_q[v]) {
+              queue[q_tail] = v;
+              q_tail = (q_tail + 1) % q_cap;
+              in_q[v] = true;
             }
           }
-          if (headroom_wh < cands[cur_pos].need_wh) {
-            headroom_wh = cands[cur_pos].need_wh;
-          }
-          target_w = headroom_wh / cands[cur_pos].hours;
         }
-      } else if (tier_need_wh > 0.0f) {
-        float ratio = remaining_wh / tier_need_wh;
-        target_w = cands[cur_pos].deficit_w * ratio;
-      }
-
-      if (target_w < 0.0f) {
-        target_w = 0.0f;
-      }
-      *out_w_rte = (int16_t)lroundf(target_w);
-      clamp_discharge_power(out_w_rte, (int32_t)max_discharge_w);
-      return true;
-    }
-
-    if (remaining_wh > 0.0f) {
-      remaining_wh -= tier_need_wh;
-      if (remaining_wh < 0.0f) {
-        remaining_wh = 0.0f;
       }
     }
-    i = tier_end;
+
+    if (dist[sink] >= -1e-3f) {
+      break;
+    }
+
+    float flow = FLT_MAX;
+    for (int v = sink; v != src; v = parent_u[v]) {
+      int e = parent_e[v];
+      if (e < 0) {
+        flow = 0.0f;
+        break;
+      }
+      if (g.edges[e].cap < flow) {
+        flow = g.edges[e].cap;
+      }
+    }
+    if (flow <= 1e-3f || flow >= FLT_MAX * 0.5f) {
+      break;
+    }
+
+    for (int v = sink; v != src; v = parent_u[v]) {
+      int e = parent_e[v];
+      g.edges[e].cap -= flow;
+      g.edges[e ^ 1].cap += flow;
+    }
   }
 
-  return false;
+  for (int32_t t = 0; t < n; t++) {
+    if (chg_edge[t] >= 0) {
+      float used = g.edges[chg_edge[t]].orig_cap - g.edges[chg_edge[t]].cap;
+      plan->chg_wh[t] = (used > 0.5f) ? used : 0.0f;
+    }
+    if (dis_edge[t] >= 0) {
+      float used = g.edges[dis_edge[t]].orig_cap - g.edges[dis_edge[t]].cap;
+      plan->dis_wh[t] = (used > 0.5f) ? used : 0.0f;
+    }
+  }
+
+  /* Pass 2: Flat-power valley charge spreading across cheap_band while
+   * keeping every charging slot profitable at the margin and preserving exact
+   * SoC feasibility (zero extra PV spill). */
+  float soc_orig[HEMS_BUFFER_SIZE + 1];
+  float soc_try[HEMS_BUFFER_SIZE + 1];
+  float chg_try[HEMS_BUFFER_SIZE];
+
+  int32_t t = 0;
+  while (t < n) {
+    if (plan->dis_wh[t] > 0.5f) {
+      t++;
+      continue;
+    }
+    int32_t vs = t;
+    while (t < n && plan->dis_wh[t] <= 0.5f) {
+      t++;
+    }
+    int32_t ve = t;
+
+    float total_c = 0.0f;
+    float min_r = FLT_MAX;
+    float max_chg_r = -FLT_MAX;
+    for (int32_t k = vs; k < ve; k++) {
+      if (plan->rate[k] < min_r) {
+        min_r = plan->rate[k];
+      }
+      if (plan->chg_wh[k] > 0.5f) {
+        total_c += plan->chg_wh[k];
+        if (plan->rate[k] > max_chg_r) {
+          max_chg_r = plan->rate[k];
+        }
+      }
+    }
+    if (total_c <= 0.5f) {
+      continue;
+    }
+
+    /* Marginal profitability ceiling: lowest-priced future discharged slot
+     * served by this valley before the next charging valley. */
+    float min_future_dis_r = FLT_MAX;
+    for (int32_t k = ve; k < n; k++) {
+      if (plan->chg_wh[k] > 0.5f) {
+        break;
+      }
+      if (plan->dis_wh[k] > 0.5f && plan->rate[k] < min_future_dis_r) {
+        min_future_dis_r = plan->rate[k];
+      }
+    }
+    float prof_cap = (min_future_dis_r < FLT_MAX)
+                         ? ((min_future_dis_r - wear) * rte)
+                         : max_chg_r;
+    float band_cap = fmaxf(max_chg_r, fminf(min_r + cheap_band, prof_cap));
+
+    mpc_slot_order_t elig[HEMS_BUFFER_SIZE];
+    int32_t elig_cnt = 0;
+    for (int32_t k = vs; k < ve; k++) {
+      if (plan->rate[k] <= band_cap + 1e-4f && plan->chg_cap_wh[k] > 0.5f) {
+        elig[elig_cnt].idx = k;
+        elig[elig_cnt].rate = plan->rate[k];
+        elig_cnt++;
+      }
+    }
+    if (elig_cnt <= 1) {
+      continue;
+    }
+
+    qsort(elig, (size_t)elig_cnt, sizeof(mpc_slot_order_t),
+          compare_mpc_slot_order_asc);
+
+    memcpy(chg_try, plan->chg_wh, sizeof(chg_try));
+    for (int32_t k = vs; k < ve; k++) {
+      chg_try[k] = 0.0f;
+    }
+
+    float rem = total_c;
+    int32_t ei = 0;
+    while (ei < elig_cnt && rem > 0.5f) {
+      float tier_max = elig[ei].rate + cheap_band;
+      int32_t e_end = ei + 1;
+      while (e_end < elig_cnt && elig[e_end].rate <= tier_max + 1e-4f) {
+        e_end++;
+      }
+
+      bool active[HEMS_BUFFER_SIZE];
+      for (int32_t j = ei; j < e_end; j++) {
+        active[j] = true;
+      }
+
+      float tier_rem = rem;
+      while (tier_rem > 0.5f) {
+        float tot_h = 0.0f;
+        for (int32_t j = ei; j < e_end; j++) {
+          if (active[j]) {
+            tot_h += plan->hours[elig[j].idx];
+          }
+        }
+        if (tot_h <= 1e-4f) {
+          break;
+        }
+        float target_w = tier_rem / tot_h;
+        bool any_capped = false;
+        for (int32_t j = ei; j < e_end; j++) {
+          if (!active[j]) {
+            continue;
+          }
+          int32_t k = elig[j].idx;
+          if (target_w * plan->hours[k] >= plan->chg_cap_wh[k] - 1e-3f) {
+            chg_try[k] = plan->chg_cap_wh[k];
+            tier_rem -= plan->chg_cap_wh[k];
+            rem -= plan->chg_cap_wh[k];
+            active[j] = false;
+            any_capped = true;
+          }
+        }
+        if (!any_capped) {
+          for (int32_t j = ei; j < e_end; j++) {
+            if (active[j]) {
+              int32_t k = elig[j].idx;
+              chg_try[k] = target_w * plan->hours[k];
+            }
+          }
+          rem -= tier_rem;
+          tier_rem = 0.0f;
+        }
+      }
+
+      ei = e_end;
+    }
+
+    mpc_sim_soc(n, init_e, max_cap_wh, plan->surplus_wh, plan->chg_wh,
+                plan->dis_wh, soc_orig);
+    mpc_sim_soc(n, init_e, max_cap_wh, plan->surplus_wh, chg_try, plan->dis_wh,
+                soc_try);
+
+    if (rem <= 1.0f && fabsf(soc_try[ve] - soc_orig[ve]) < 1.0f) {
+      memcpy(plan->chg_wh, chg_try, sizeof(chg_try));
+    }
+  }
+
+  /* Pass 3: Merit-preserving discharge tier smoothing.
+   * Pulls forward discharge from the cheapest eligible future slot within
+   * `smooth_band = min(cheap_band, hold_spread)` so minor price noise does not
+   * trigger Hold-SoC while strictly preserving the highest-priced peak hours.
+   */
+  float smooth_band = fminf(cheap_band, hold_spread);
+  mpc_sim_soc(n, init_e, max_cap_wh, plan->surplus_wh, plan->chg_wh,
+              plan->dis_wh, plan->soc_wh);
+
+  if (smooth_band > 1e-4f) {
+    for (int32_t i = 0; i < n; i++) {
+      if (plan->chg_wh[i] > 0.5f ||
+          (plan->dis_cap_wh[i] - plan->dis_wh[i]) <= 0.5f) {
+        continue;
+      }
+      if ((plan->soc_wh[i] - plan->dis_wh[i]) <= 0.5f) {
+        continue;
+      }
+
+      mpc_slot_order_t donors[HEMS_BUFFER_SIZE];
+      int32_t donor_cnt = 0;
+      for (int32_t k = i + 1; k < n; k++) {
+        if (plan->chg_wh[k] > 0.5f) {
+          break;
+        }
+        if (plan->dis_wh[k] > 0.5f &&
+            plan->rate[k] <= (plan->rate[i] + smooth_band + 1e-4f)) {
+          donors[donor_cnt].idx = k;
+          donors[donor_cnt].rate = plan->rate[k];
+          donor_cnt++;
+        }
+      }
+
+      if (donor_cnt > 1) {
+        qsort(donors, (size_t)donor_cnt, sizeof(mpc_slot_order_t),
+              compare_mpc_slot_order_asc);
+      }
+
+      for (int32_t d_i = 0; d_i < donor_cnt; d_i++) {
+        int32_t k = donors[d_i].idx;
+        float min_soc = FLT_MAX;
+        for (int32_t m = i + 1; m <= k; m++) {
+          if (plan->soc_wh[m] < min_soc) {
+            min_soc = plan->soc_wh[m];
+          }
+        }
+        float room_i = plan->dis_cap_wh[i] - plan->dis_wh[i];
+        float shift = fminf(room_i, fminf(plan->dis_wh[k], min_soc));
+        if (shift > 0.5f) {
+          plan->dis_wh[i] += shift;
+          plan->dis_wh[k] -= shift;
+          mpc_sim_soc(n, init_e, max_cap_wh, plan->surplus_wh, plan->chg_wh,
+                      plan->dis_wh, plan->soc_wh);
+          if ((plan->dis_cap_wh[i] - plan->dis_wh[i]) <= 0.5f) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  mpc_sim_soc(n, init_e, max_cap_wh, plan->surplus_wh, plan->chg_wh,
+              plan->dis_wh, plan->soc_wh);
 }
+
+/* ========================================================================== *
+ * Real-Time 15-Minute Demand Guard & Public Schedule Dispatch                *
+ * ========================================================================== */
 
 /**
  * @brief Enforces a 15-minute average grid import cap (e.g. 9000 W) at any
- * time of day and compensates shaved battery capacity during low-load periods.
+ *        time of day and compensates shaved battery capacity during low-load
+ *        periods.
  *
- * @return Short reason string if this guard overrode `disp`, or NULL if
- * untouched.
+ * @param dg              Persisted 15-minute rolling-bucket guard state.
+ * @param tel             Live telemetry snapshot.
+ * @param cfg             System configuration (`max_demand_15m_w`).
+ * @param max_cap_wh      Usable battery capacity above `min_soc` [Wh].
+ * @param max_charge_w    Inverter maximum charging power [W].
+ * @param max_discharge_w Inverter maximum discharging power [W].
+ * @param disp            In/out active-slot dispatch command to guard.
+ * @return Short `mode_reason` tag (`"demand_shave"`, `"demand_shave_empty"`,
+ *         or `"demand_comp"`) if overridden, or `NULL` if untouched.
  */
 static const char *demand_guard_apply(hems_demand_guard_t *dg,
                                       const hems_telemetry_t *tel,
@@ -1295,6 +1414,31 @@ static const char *demand_guard_apply(hems_demand_guard_t *dg,
   return NULL;
 }
 
+/**
+ * @brief Computes optimal SunSpec battery dispatch commands across the active
+ *        rolling horizon.
+ *
+ * Pipeline stages:
+ *  1. Assemble the contiguous epoch-indexed horizon (`mpc_plan_t`) starting at
+ *     the aligned current hour, blending live PV (70%) with Solcast forecast
+ *     (30%) on slot 0 and crossing midnight seamlessly.
+ *  2. Solve the entire horizon once via `mpc_solve_horizon()` so live
+ *     single-step ticks (`full_horizon == false`) and full schedule rebuilds
+ *     (`full_horizon == true`) produce identical slot-0 decisions.
+ *  3. Translate planned charge/discharge/hold actions into SunSpec
+ *     `StorCtl_Mod`/`OutWRte`/`InWRte` commands and apply optional community
+ *     export, negative-rate forced charging, real-time `max_grid` hysteresis,
+ *     heat-pump DHW control, and 15-minute `demand_guard_apply()` overrides.
+ *
+ * @param state        In/out HEMS state (`ring`, `peaks`, `schedule`, guards).
+ * @param telemetry    Current live plant telemetry snapshot.
+ * @param cfg          System configuration parameters.
+ * @param full_horizon If `true`, populate all solved horizon slots in
+ *                     `state->schedule[]`; if `false`, update only slot 0.
+ * @param comm_cb      Optional energy-community export callback (may be NULL).
+ * @param comm_ctx     Opaque user context forwarded to `comm_cb`.
+ * @return `0` on success, `-1` on invalid arguments.
+ */
 int optimizer_compute_schedule(hems_state_t *state,
                                const hems_telemetry_t *telemetry,
                                const hems_config_t *cfg, bool full_horizon,
@@ -1311,8 +1455,6 @@ int optimizer_compute_schedule(hems_state_t *state,
           ? cfg->lookahead_hours
           : HEMS_LOOKAHEAD_HOURS;
 
-  /* Prefer configured nominal battery capacity and min_soc if available;
-   * otherwise derive usable capacity safely from telemetry. */
   float max_cap_wh = 10000.0f;
   if (cfg->t_wh_bat > 0) {
     int32_t min_soc =
@@ -1328,7 +1470,6 @@ int optimizer_compute_schedule(hems_state_t *state,
     max_cap_wh = telemetry->bat_netto_wh;
   }
 
-  float sim_bat_netto = telemetry->bat_netto_wh;
   float weight_ratio = (float)cfg->forecast_weight / 100.0f;
   float round_trip_eff =
       (cfg->round_trip_eff >= 0.50f && cfg->round_trip_eff <= 1.0f)
@@ -1345,12 +1486,19 @@ int optimizer_compute_schedule(hems_state_t *state,
                           : HEMS_HOLD_SPREAD_EUR_MWH;
   bool is_single_step = !full_horizon;
   int32_t minute = telemetry->local_minute;
-
-  /* Interval minutes passed to external community callback (defaults to 60 if
-   * 0) */
   int32_t eff_interval_min = (cfg->interval_min > 0 && cfg->interval_min <= 60)
                                  ? cfg->interval_min
                                  : 60;
+
+  /* 1. Build contiguous rolling epoch horizon (crosses midnight seamlessly) */
+  mpc_plan_t plan;
+  memset(&plan, 0, sizeof(plan));
+
+  float slot0_rem_hour_frac = 1.0f;
+  float slot0_step_hours = 1.0f;
+  uint16_t slot0_rvrt_tms = 3600;
+  compute_slot_timing(minute, cfg->interval_min, true, &slot0_rem_hour_frac,
+                      &slot0_step_hours, &slot0_rvrt_tms);
 
   for (int32_t off = 0; off < horizon_limit; off++) {
     time_t cur_epoch = base_epoch + ((time_t)off * 3600);
@@ -1361,86 +1509,86 @@ int optimizer_compute_schedule(hems_state_t *state,
       break;
     }
 
-    /* Capture previous tick's commanded charge power before
-     * distribute_charge_by_cost() overwrites state->schedule[slot_idx]. */
+    float prod_w = rd->produce * weight_ratio;
+    if (off == 0) {
+      /* Blend live PV telemetry (70%) with Solcast hourly forecast (30%) */
+      float live_pv_w = fmaxf(0.0f, telemetry->pv_power_w);
+      prod_w = 0.7f * live_pv_w + 0.3f * prod_w;
+    }
+
+    plan.hours[off] = (off == 0) ? slot0_rem_hour_frac : 1.0f;
+    plan.rate[off] = rd->rate;
+    plan.pv_w[off] = prod_w;
+    plan.cons_w[off] = rd->consume;
+    plan.count++;
+  }
+
+  if (plan.count == 0) {
+    return 0;
+  }
+
+  /* 2. Solve the entire horizon once (slot 0 is identical for live & rebuild)
+   */
+  mpc_solve_horizon(&plan, telemetry->bat_netto_wh, max_cap_wh,
+                    (float)max_charge, (float)max_discharge, round_trip_eff,
+                    battery_wear, cheap_band, hold_spread);
+
+  /* 3. Translate optimal plan into SunSpec commands + real-time safety guards
+   */
+  int32_t out_limit = is_single_step ? 1 : plan.count;
+
+  for (int32_t off = 0; off < out_limit; off++) {
+    time_t cur_epoch = base_epoch + ((time_t)off * 3600);
+    size_t slot_idx = hems_epoch_to_slot(cur_epoch);
+    const hems_slot_t *rd = &state->ring[slot_idx];
+
     float prev_cmd_w = 0.0f;
     if (off == 0 && state->schedule[slot_idx].epoch_hour == cur_epoch &&
         state->schedule[slot_idx].out_w_rte < 0) {
       prev_cmd_w = (float)(-state->schedule[slot_idx].out_w_rte);
     }
 
-    float rem_hour_frac = 1.0f;
-    float step_hours = 1.0f;
-    uint16_t rvrt_tms = 3600;
-    compute_slot_timing(minute, cfg->interval_min, (off == 0), &rem_hour_frac,
-                        &step_hours, &rvrt_tms);
-
-    /* Scale instantaneous grid power across the active evaluation step (not
-     * full hour if running on short sub-hour ticks) to avoid extrapolating
-     * short load spikes. */
+    float rem_hour_frac = plan.hours[off];
+    float step_hours = (off == 0) ? slot0_step_hours : 1.0f;
+    uint16_t rvrt_tms = (off == 0) ? slot0_rvrt_tms : 3600;
     float ac_cons =
         (off == 0) ? (telemetry->ac_grid_power_w * step_hours) : 0.0f;
-    float slot_weighted_prod = rd->produce * weight_ratio;
-    if (off == 0) {
-      /* Blend live PV telemetry (70%) with the hourly Solcast forecast (30%)
-       * so sudden cloud cover is reflected immediately. */
-      float live_pv_w = fmaxf(0.0f, telemetry->pv_power_w);
-      slot_weighted_prod = 0.7f * live_pv_w + 0.3f * slot_weighted_prod;
-    }
 
     hems_peak_period_t pd;
     bool has_next_peak = find_active_or_next_peak(state, off, &pd);
 
     float rem_cons = 0.0f;
     float rem_prod = 0.0f;
-
-    if (!has_next_peak) {
-      pd.sum_consume = rd->consume * rem_hour_frac;
-      pd.sum_produce = slot_weighted_prod * rem_hour_frac;
-      pd.sum_diff = pd.sum_consume + pd.sum_produce;
-    } else {
-      /* Sum remaining whole hours after `off` up to `pd.end_offset`: `[off + 1,
-       * pd.end_offset)` */
-      int32_t query_off = off;
-      if (cfg->compat_legacy_bounds && rd->local_hour == 23 && query_off > 0) {
-        query_off = off - 1;
-      }
-
-      sum_window_metrics(state, base_epoch, query_off + 1, pd.end_offset,
+    if (has_next_peak) {
+      sum_window_metrics(state, base_epoch, off + 1, pd.end_offset,
                          weight_ratio, false, &rem_cons, &rem_prod, NULL, NULL,
                          NULL);
-
       rem_cons += (rd->consume * rem_hour_frac);
-      rem_prod += (slot_weighted_prod * rem_hour_frac);
-
-      /* Compute expected production and buy weights strictly inside the
-       * off-peak valley `[off, pd.start_offset)` before the upcoming peak
-       * starts. */
-      if (off < pd.start_offset) {
-        float valley_cons = 0.0f;
-        float valley_prod = 0.0f;
-        float valley_buy = 0.0f;
-        sum_window_metrics(state, base_epoch, off + 1, pd.start_offset,
-                           weight_ratio, false, &valley_cons, &valley_prod,
-                           &valley_buy, NULL, NULL);
-        pd.sum_produce = valley_prod + (slot_weighted_prod * rem_hour_frac);
-        pd.sum_buy = valley_buy + rd->buy;
-      }
-      pd.sum_diff = pd.sum_consume + pd.sum_produce;
+      rem_prod += (plan.pv_w[off] * rem_hour_frac);
+    } else {
+      rem_cons = rd->consume * rem_hour_frac;
+      rem_prod = plan.pv_w[off] * rem_hour_frac;
+      pd.sum_consume = rem_cons;
     }
 
-    float shifted_load_wh = 0.0f;
-    float sim_target_peak_rate = 0.0f;
-    bool has_sim_peak_rate = false;
-
-    /* Off-peak multi-valley simulation (port of ctrl_simulation) */
-    if (!pd.is_peak && cfg->enable_simulation) {
-      (void)simulate_load_shift_internal(
-          state, base_epoch, off, &pd, &shifted_load_wh, &sim_target_peak_rate,
-          &has_sim_peak_rate);
+    float bat_netto = plan.soc_wh[off];
+    float bat_percent =
+        (max_cap_wh > 0.0f) ? (bat_netto / max_cap_wh * 100.0f) : 0.0f;
+    if (bat_percent > 100.0f) {
+      bat_percent = 100.0f;
     }
 
-    /* Initialize default dispatch record for this slot */
+    float cur_demand = 0.0f;
+    for (int32_t k = off; k < plan.count; k++) {
+      cur_demand -= plan.deficit_wh[k];
+    }
+
+    float avg_peak_rate = 0.0f;
+    bool has_profit_cap =
+        has_next_peak &&
+        (avg_rate_in_range(state, base_epoch, pd.start_offset, pd.end_offset,
+                           false, &avg_peak_rate) == 0);
+
     hems_dispatch_t disp;
     memset(&disp, 0, sizeof(disp));
     disp.epoch_hour = cur_epoch;
@@ -1454,551 +1602,213 @@ int optimizer_compute_schedule(hems_state_t *state,
     disp.dhw_update_req = false;
     disp.dhw_new_setpoint_c = telemetry->dhw_setpoint_temp_c;
     strncpy(disp.mode_reason, "auto", sizeof(disp.mode_reason) - 1);
-    disp.shifted_load_wh = shifted_load_wh;
-    disp.pred_pv_w = slot_weighted_prod;
+    disp.pred_pv_w = plan.pv_w[off];
     disp.pred_cons_w = rd->consume;
+    disp.avg_peak_rate = avg_peak_rate;
+    disp.max_profitable_rate =
+        has_profit_cap ? ((avg_peak_rate - battery_wear) * round_trip_eff)
+                       : 0.0f;
+    disp.saved_wh = resolve_saved_energy(
+        is_single_step, off, rd->local_hour, (off == 0) ? minute : 0, cur_epoch,
+        (double)telemetry->bat_netto_wh, state);
 
-    double bat_saved =
-        resolve_saved_energy(is_single_step, off, rd->local_hour, minute,
-                             cur_epoch, (double)telemetry->bat_netto_wh, state);
-    disp.saved_wh = bat_saved;
+    /* Core MPC dispatch mapping */
+    if (plan.chg_wh[off] > 0.5f) {
+      float chg_w = plan.chg_wh[off] / fmaxf(rem_hour_frac, 1.0f / 60.0f);
+      disp.out_w_rte = (int16_t)(-lroundf(chg_w));
+      clamp_charge_power(&disp.out_w_rte, max_charge);
+      disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
+      strncpy(disp.mode_reason, "valley_charge", sizeof(disp.mode_reason) - 1);
+    } else if (plan.dis_wh[off] > 0.5f) {
+      float target_w = 0.0f;
+      bool is_partial = (plan.dis_wh[off] < (plan.dis_cap_wh[off] - 1.0f));
 
-    float bat_netto = sim_bat_netto;
-    float bat_percent =
-        (max_cap_wh > 0.0f) ? (sim_bat_netto / max_cap_wh * 100.0f) : 0.0f;
-    float cur_demand = 0.0f;
-
-    if (bat_percent > 100.0f)
-      bat_percent = 100.0f;
-
-    if (pd.is_peak) {
-      /* ==================== PEAK PERIOD DISPATCH ==================== */
-      /* Build merit-order discharge candidates across the active peak and any
-       * subsequent peaks that cannot be profitably recharged from the grid in
-       * the intervening valley (e.g. split morning/evening peaks). */
-      discharge_slot_cand_t d_cands[HEMS_BUFFER_SIZE];
-      size_t d_count = 0;
-      float ext_rem_cons = rem_cons;
-      float ext_rem_prod = rem_prod;
-      float ext_valley_pv_wh = 0.0f;
-
-      for (int32_t p_off = off;
-           p_off < pd.end_offset && d_count < HEMS_BUFFER_SIZE; p_off++) {
-        const hems_slot_t *ps = get_slot_at_offset(state, base_epoch, p_off);
-        if (!ps) {
-          continue;
-        }
-        float prod_p = (p_off == off) ? slot_weighted_prod
-                                      : (ps->produce * weight_ratio);
-        float net_p = ps->consume + prod_p;
-        float def_w = (net_p < 0.0f) ? (-net_p) : 0.0f;
-        if (def_w > (float)max_discharge) {
-          def_w = (float)max_discharge;
-        }
-        float hrs_p = (p_off == off) ? rem_hour_frac : 1.0f;
-        if (hrs_p < (1.0f / 60.0f)) {
-          hrs_p = 1.0f / 60.0f;
-        } else if (hrs_p > 1.0f) {
-          hrs_p = 1.0f;
-        }
-
-        d_cands[d_count].orig_order = (size_t)(p_off - off);
-        d_cands[d_count].rate = ps->rate;
-        d_cands[d_count].deficit_w = def_w;
-        d_cands[d_count].hours = hrs_p;
-        d_cands[d_count].need_wh = def_w * hrs_p;
-        d_count++;
-      }
-
-      int32_t prev_peak_end = pd.end_offset;
-      for (size_t pk_i = 0;
-           pk_i < state->peak_count && d_count < HEMS_BUFFER_SIZE; pk_i++) {
-        const hems_peak_period_t *pk = &state->peaks[pk_i];
-        if (pk->end_offset <= 0 || pk->start_offset < prev_peak_end) {
-          continue;
-        }
-
-        /* Inspect intervening valley `[prev_peak_end, pk->start_offset)` */
-        float valley_min_rate = FLT_MAX;
-        float valley_pv_surplus = 0.0f;
-        for (int32_t v_off = prev_peak_end; v_off < pk->start_offset; v_off++) {
-          const hems_slot_t *vs = get_slot_at_offset(state, base_epoch, v_off);
-          if (!vs) {
-            continue;
-          }
-          if (vs->rate < valley_min_rate) {
-            valley_min_rate = vs->rate;
-          }
-          float net_v = (vs->produce * weight_ratio) + vs->consume;
-          if (net_v > 0.0f) {
-            valley_pv_surplus += net_v;
-          }
-        }
-
-        /* Find highest rate in upcoming peak `pk` */
-        float next_pk_max_rate = -FLT_MAX;
-        for (int32_t p_off = pk->start_offset; p_off < pk->end_offset;
-             p_off++) {
-          const hems_slot_t *ps = get_slot_at_offset(state, base_epoch, p_off);
-          if (ps && ps->rate > next_pk_max_rate) {
-            next_pk_max_rate = ps->rate;
-          }
-        }
-
-        /* Stop extending if the intervening valley allows profitable grid
-         * recharging for the next peak */
-        if (valley_min_rate < FLT_MAX && next_pk_max_rate > -FLT_MAX &&
-            valley_min_rate <
-                ((next_pk_max_rate - battery_wear) * round_trip_eff)) {
-          break;
-        }
-
-        ext_valley_pv_wh += valley_pv_surplus;
-
-        for (int32_t p_off = pk->start_offset;
-             p_off < pk->end_offset && d_count < HEMS_BUFFER_SIZE; p_off++) {
-          const hems_slot_t *ps = get_slot_at_offset(state, base_epoch, p_off);
-          if (!ps) {
-            continue;
-          }
-          float prod_p = ps->produce * weight_ratio;
-          float net_p = ps->consume + prod_p;
-          ext_rem_cons += ps->consume;
-          ext_rem_prod += prod_p;
-          float def_w = (net_p < 0.0f) ? (-net_p) : 0.0f;
-          if (def_w > (float)max_discharge) {
-            def_w = (float)max_discharge;
-          }
-
-          d_cands[d_count].orig_order = (size_t)(p_off - off);
-          d_cands[d_count].rate = ps->rate;
-          d_cands[d_count].deficit_w = def_w;
-          d_cands[d_count].hours = 1.0f;
-          d_cands[d_count].need_wh = def_w;
-          d_count++;
-        }
-
-        prev_peak_end = pk->end_offset;
-      }
-
-      cur_demand = HEMS_DEMAND_OVERHEAD *
-                   (ext_rem_prod + ext_rem_cons + ext_valley_pv_wh - ac_cons);
-      if (cur_demand > 0.0f) {
-        cur_demand = 0.0f;
-      }
-
-      if (bat_netto <= 0.0f || (bat_netto + cur_demand) > 0.0f) {
-        disp.out_w_rte = 0;
-        disp.stor_ctl_mod = HEMS_CTL_MODE_AUTO;
+      if (cfg->strict_discharging || is_partial) {
+        target_w = plan.dis_wh[off] / fmaxf(rem_hour_frac, 1.0f / 60.0f);
       } else {
-        float avail_dis_wh = fminf(max_cap_wh, bat_netto + ext_valley_pv_wh);
-        int16_t target_out_w = 0;
-        if (distribute_discharge_by_cost(
-                d_cands, d_count, avail_dis_wh, (float)max_discharge,
-                cheap_band, cfg->strict_discharging, &target_out_w)) {
-          disp.out_w_rte = target_out_w;
+        /* Flex mode: grant discharge headroom for real-time load spikes while
+         * reserving energy needed by strictly pricier future slots. */
+        float reserved_wh = 0.0f;
+        for (int32_t k = off + 1; k < plan.count; k++) {
+          if (plan.chg_wh[k] > 0.5f || plan.soc_wh[k] <= 0.5f) {
+            break;
+          }
+          if (plan.dis_wh[k] > 0.5f &&
+              plan.rate[k] > (plan.rate[off] + cheap_band)) {
+            reserved_wh += plan.dis_wh[k];
+          }
+        }
+        float headroom_wh = fmaxf(plan.dis_wh[off], bat_netto - reserved_wh);
+        target_w = headroom_wh / fmaxf(rem_hour_frac, 1.0f / 60.0f);
+      }
+
+      disp.out_w_rte = (int16_t)lroundf(target_w);
+      clamp_discharge_power(&disp.out_w_rte, max_discharge);
+      disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
+      strncpy(disp.mode_reason,
+              cfg->strict_discharging ? "peak_merit_strict" : "peak_merit_flex",
+              sizeof(disp.mode_reason) - 1);
+    } else if (plan.deficit_wh[off] > 0.5f && bat_netto > 0.5f) {
+      /* Hold SoC: battery has usable energy that the MPC reserved for a higher-
+       * value future slot or terminal reserve. */
+      disp.out_w_rte = 0;
+      disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
+      strncpy(disp.mode_reason, pd.is_peak ? "peak_hold_soc" : "hold_soc",
+              sizeof(disp.mode_reason) - 1);
+    }
+
+    /* Optional Grid / Energy Community Export on high SoC */
+    if ((cfg->enable_export || cfg->auto_export) && is_single_step &&
+        disp.out_w_rte >= 0 && (bat_netto + rem_cons) > 0.0f &&
+        disp.saved_wh > 0.0 && pd.sum_consume < 0.0f) {
+      int32_t bat_cur = (int32_t)lroundf(bat_netto);
+      int32_t bat_feedin =
+          (int32_t)lroundf(0.5f * (bat_netto + rem_cons - ac_cons));
+      if (bat_feedin > bat_cur) {
+        bat_feedin = bat_cur - 1;
+      }
+
+      int32_t tmp_in_w_rte = 0;
+      if (comm_cb && comm_cb(max_discharge, bat_cur, bat_feedin,
+                             eff_interval_min, &tmp_in_w_rte, comm_ctx) == 0) {
+        /* Community allocation succeeded */
+      } else if (cfg->enable_export) {
+        tmp_in_w_rte = (int32_t)lroundf((rd->sell * (float)bat_feedin) / 2.0f);
+      }
+
+      if (tmp_in_w_rte > 0 && telemetry->pv_power_w < (float)tmp_in_w_rte) {
+        disp.out_w_rte =
+            (int16_t)(tmp_in_w_rte +
+                      (int32_t)lroundf((-rd->consume / -pd.sum_consume) *
+                                       (float)disp.saved_wh));
+        clamp_discharge_power(&disp.out_w_rte, max_discharge);
+        disp.in_w_rte = (int16_t)(-tmp_in_w_rte);
+        disp.stor_ctl_mod = HEMS_CTL_MODE_BOTH;
+      }
+    }
+
+    /* Negative / Ultra-Low Rate Forced Charging Override */
+    if (!pd.is_peak && rd->rate < cfg->min_rate && disp.out_w_rte == 0 &&
+        bat_percent < 75.0f) {
+      float scale = 1.0f;
+      if (rd->rate < 0.0f && state->window_min_rate < -1e-6f) {
+        scale = rd->rate / state->window_min_rate;
+      } else if (rd->buy > 1.0f) {
+        scale = rd->buy / 2.0f;
+      }
+      float charge_w = (float)cfg->forced_charging * scale;
+      if (charge_w > 0.0f) {
+        disp.out_w_rte = (int16_t)(-lroundf(charge_w));
+        clamp_charge_power(&disp.out_w_rte, max_charge);
+        disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
+        strncpy(disp.mode_reason, "forced_charge",
+                sizeof(disp.mode_reason) - 1);
+      }
+    }
+
+    /* Real-Time Max-Grid Import & Oscillation Guard (off == 0 only) */
+    if (off == 0) {
+      bool charging_requested = (disp.out_w_rte < 0);
+
+      if (charging_requested && cfg->max_grid > 0) {
+        float max_grid_w = (float)cfg->max_grid;
+        float margin_w = fminf(HEMS_GRID_MARGIN_W, max_grid_w * 0.10f);
+        float hyst_w = fminf(HEMS_GRID_HYST_W, max_grid_w * 0.25f);
+        float min_charge_w =
+            fminf(HEMS_GRID_MIN_CHARGE_W, (hyst_w - margin_w) * 0.8f);
+        if (min_charge_w < 0.0f) {
+          min_charge_w = 0.0f;
+        }
+
+        float active_charge_w =
+            (telemetry->bat_charge_w > 0.0f) ? telemetry->bat_charge_w : 0.0f;
+        float base_grid_w = telemetry->ac_grid_power_w - active_charge_w;
+        float release_threshold_w = max_grid_w - hyst_w;
+        float target_ceiling_w = max_grid_w - margin_w;
+        float req_charge_w = (float)(-disp.out_w_rte);
+
+        if (state->grid_hold_active &&
+            state->grid_hold_until_epoch >
+                (telemetry->now_epoch + (time_t)HEMS_GRID_HOLD_COOLDOWN_S)) {
+          state->grid_hold_until_epoch =
+              telemetry->now_epoch + (time_t)HEMS_GRID_HOLD_COOLDOWN_S;
+        }
+
+        if (telemetry->ac_grid_power_w > max_grid_w) {
+          state->grid_hold_active = true;
+          state->grid_hold_until_epoch =
+              telemetry->now_epoch + (time_t)HEMS_GRID_HOLD_COOLDOWN_S;
+        } else if (state->grid_hold_active) {
+          if (telemetry->now_epoch >= state->grid_hold_until_epoch &&
+              base_grid_w <= release_threshold_w) {
+            state->grid_hold_active = false;
+            state->grid_hold_until_epoch = 0;
+          }
+        }
+
+        if (state->grid_hold_active) {
           disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
-          strncpy(disp.mode_reason,
-                  (target_out_w == 0)
-                      ? "peak_hold_soc"
-                      : (cfg->strict_discharging ? "peak_merit_strict"
-                                                 : "peak_merit_flex"),
+          disp.out_w_rte = 0;
+          disp.in_w_rte = 0;
+          strncpy(disp.mode_reason, "grid_guard_hold",
                   sizeof(disp.mode_reason) - 1);
         } else {
-          disp.out_w_rte = 0;
-          disp.stor_ctl_mod = HEMS_CTL_MODE_AUTO;
-        }
-      }
+          float avail_w = target_ceiling_w - base_grid_w;
+          float target_charge_w = fminf(req_charge_w, avail_w);
 
-      /* Optional Grid / Energy Community Export on high SoC */
-      if ((cfg->enable_export || cfg->auto_export) && is_single_step &&
-          (bat_netto + rem_cons) > 0.0f && bat_saved > 0.0) {
-        int32_t bat_cur = (int32_t)lroundf(bat_netto);
-        int32_t bat_feedin =
-            (int32_t)lroundf(0.5f * (bat_netto + rem_cons - ac_cons));
-        if (bat_feedin > bat_cur) {
-          bat_feedin = bat_cur - 1;
-        }
-
-        int32_t tmp_in_w_rte = 0;
-        if (comm_cb &&
-            comm_cb(max_discharge, bat_cur, bat_feedin, eff_interval_min,
-                    &tmp_in_w_rte, comm_ctx) == 0) {
-          /* Community allocation succeeded */
-        } else if (cfg->enable_export) {
-          tmp_in_w_rte =
-              (int32_t)lroundf((rd->sell * (float)bat_feedin) / 2.0f);
-        }
-
-        if (tmp_in_w_rte > 0 && telemetry->pv_power_w < (float)tmp_in_w_rte &&
-            pd.sum_consume < 0.0f) {
-          disp.out_w_rte =
-              (int16_t)(tmp_in_w_rte +
-                        (int32_t)lroundf((-rd->consume / -pd.sum_consume) *
-                                         (float)bat_saved));
-          clamp_discharge_power(&disp.out_w_rte, max_discharge);
-          disp.in_w_rte = (int16_t)(-tmp_in_w_rte);
-          disp.stor_ctl_mod = HEMS_CTL_MODE_BOTH;
-        }
-      }
-
-      /* Heat-pump DHW peak reset (reset boost back to 40.0 C during peak) */
-      if (cfg->enable_heatpump && is_single_step &&
-          telemetry->dhw_setpoint_temp_c > 40.0f) {
-        disp.dhw_update_req = true;
-        disp.dhw_new_setpoint_c = 40.0f;
-      }
-
-      /* Clear off-peak max-grid charge guard latch during peak slots */
-      if (off == 0) {
-        state->grid_hold_active = false;
-        state->grid_hold_until_epoch = 0;
-      }
-
-    } else {
-      /* ================== OFF-PEAK PERIOD DISPATCH ================== */
-      /* `rem_prod + rem_cons` already spans `[off, pd.end_offset)` (both valley
-       * and peak). Only add simulated extra multi-valley shifted load
-       * (`pd.sum_consume - pd.sum_diff_orig`) without double-counting the
-       * peak's base consumption or valley solar. */
-      float net_window_balance =
-          rem_prod + rem_cons + shifted_load_wh - ac_cons;
-      cur_demand = HEMS_DEMAND_OVERHEAD * net_window_balance;
-      if (cur_demand > 0.0f) {
-        cur_demand = 0.0f;
-      }
-
-      /* Demand-weighted target peak rate for both the charge profitability
-       * gate and off-peak Hold-SoC preservation check. */
-      float avg_peak_rate = 0.0f;
-      bool has_profit_cap = false;
-      if (has_sim_peak_rate) {
-        avg_peak_rate = sim_target_peak_rate;
-        has_profit_cap = true;
-      } else if (has_next_peak &&
-                 avg_rate_in_range(state, base_epoch, pd.start_offset,
-                                   pd.end_offset, false, &avg_peak_rate) == 0) {
-        has_profit_cap = true;
-      }
-
-      /* Preserve existing usable SoC across non-charging off-peak slots when
-       * an upcoming peak is meaningfully pricier than the current valley slot.
-       */
-      disp.avg_peak_rate = avg_peak_rate;
-      disp.max_profitable_rate =
-          has_profit_cap ? ((avg_peak_rate - battery_wear) * round_trip_eff)
-                         : 0.0f;
-
-      bool hold_soc_beneficial = has_next_peak && (off < pd.start_offset) &&
-                                 (bat_netto > 0.5f) && has_profit_cap &&
-                                 (avg_peak_rate > (rd->rate + hold_spread));
-
-      if ((bat_netto + cur_demand) < 0.0f && bat_percent < 90.0f) {
-        if (rem_cons < 0.0f && pd.sum_buy > 0.0f) {
-
-          size_t charge_slots[HEMS_BUFFER_SIZE];
-          size_t count = 0;
-          bool cur_slot_profitable = false;
-
-          int32_t limit_off = (pd.is_peak == false && pd.start_offset > off)
-                                  ? pd.start_offset
-                                  : (off + 1);
-
-          /* Only excess PV after covering valley house load charges the
-           * battery */
-          float valley_net_surplus = 0.0f;
-          arb_valley_slot_t v_cands[HEMS_BUFFER_SIZE];
-          size_t v_count = 0;
-
-          for (int32_t c_off = off;
-               c_off < limit_off && v_count < HEMS_BUFFER_SIZE; c_off++) {
-            const hems_slot_t *vs =
-                get_slot_at_offset(state, base_epoch, c_off);
-            if (!vs) {
-              continue;
-            }
-            float frac = (c_off == off) ? rem_hour_frac : 1.0f;
-            float prod_v = (c_off == off) ? slot_weighted_prod
-                                          : (vs->produce * weight_ratio);
-            float net_v = (prod_v + vs->consume) * frac;
-            if (net_v > 0.0f) {
-              valley_net_surplus += net_v;
-            }
-
-            time_t c_epoch = base_epoch + ((time_t)c_off * 3600);
-            v_cands[v_count].slot_idx = hems_epoch_to_slot(c_epoch);
-            v_cands[v_count].orig_order = (size_t)(c_off - off);
-            v_cands[v_count].rate = vs->rate;
-            v_cands[v_count].cap_wh = (float)max_charge * frac;
-            v_count++;
-          }
-
-          /* Cap to the physical remaining battery capacity */
-          float empty_wh = max_cap_wh - bat_netto;
-          if (empty_wh < 0.0f)
-            empty_wh = 0.0f;
-
-          float required_charge_wh = 0.0f;
-          if (has_next_peak) {
-            /* Collect target peak slices: primary upcoming peak plus any
-             * multi-valley shifted future peaks (`simulation: yes`). */
-            arb_peak_slot_t p_cands[HEMS_BUFFER_SIZE];
-            size_t p_count = 0;
-            append_arb_peak_range(state, base_epoch, pd.start_offset,
-                                  pd.end_offset, weight_ratio, 1.0f, p_cands,
-                                  &p_count);
-            if (cfg->enable_simulation && shifted_load_wh < -0.5f) {
-              size_t shifted_idx = 0;
-              for (size_t pk_i = 0; pk_i < state->peak_count; pk_i++) {
-                const hems_peak_period_t *pk = &state->peaks[pk_i];
-                if (pk->end_offset > 0 && pk->start_offset > pd.start_offset) {
-                  shifted_idx++;
-                  float scale = (shifted_idx == 1) ? 0.75f : 0.25f;
-                  append_arb_peak_range(state, base_epoch, pk->start_offset,
-                                        pk->end_offset, weight_ratio, scale,
-                                        p_cands, &p_count);
-                  if (shifted_idx >= 2) {
-                    break;
-                  }
-                }
-              }
-            }
-
-            /* Pass only valley PV surplus as free energy so existing SoC
-             * reserved for split peaks does not mask profitable overnight
-             * arbitrage during full-horizon rebuilds. */
-            required_charge_wh = compute_marginal_arbitrage_wh(
-                v_cands, v_count, p_cands, p_count,
-                valley_net_surplus, empty_wh, round_trip_eff,
-                battery_wear, charge_slots, &count, &cur_slot_profitable);
-          } else {
-            /* No upcoming peak in horizon: fall back to deficit-based charge */
-            for (size_t vi = 0; vi < v_count; vi++) {
-              charge_slots[count++] = v_cands[vi].slot_idx;
-              if (v_cands[vi].orig_order == 0) {
-                cur_slot_profitable = true;
-              }
-            }
-            required_charge_wh =
-                (-pd.sum_consume) - valley_net_surplus - bat_netto;
-            if (required_charge_wh < 0.0f) {
-              required_charge_wh = 0.0f;
-            }
-            if (required_charge_wh > empty_wh) {
-              required_charge_wh = empty_wh;
-            }
-          }
-
-          if (required_charge_wh > 0.5f && count > 0) {
-            float first_slot_hours = cur_slot_profitable ? rem_hour_frac : 1.0f;
-            distribute_charge_by_cost(state, charge_slots, count,
-                                      required_charge_wh, (float)max_charge,
-                                      first_slot_hours, cheap_band);
-          }
-
-          if (required_charge_wh > 0.5f && cur_slot_profitable &&
-              state->schedule[slot_idx].out_w_rte < 0) {
-            disp.out_w_rte = state->schedule[slot_idx].out_w_rte;
-            disp.stor_ctl_mod = state->schedule[slot_idx].stor_ctl_mod;
-            strncpy(disp.mode_reason, "valley_charge",
-                    sizeof(disp.mode_reason) - 1);
-          } else {
-            disp.out_w_rte = 0;
-            disp.stor_ctl_mod =
-                hold_soc_beneficial ? HEMS_CTL_MODE_OUT : HEMS_CTL_MODE_AUTO;
-            if (hold_soc_beneficial) {
-              strncpy(disp.mode_reason, "hold_soc",
-                      sizeof(disp.mode_reason) - 1);
-            }
-          }
-
-        } else {
-          disp.out_w_rte = 0;
-          disp.stor_ctl_mod =
-              hold_soc_beneficial ? HEMS_CTL_MODE_OUT : HEMS_CTL_MODE_AUTO;
-        }
-      } else if ((bat_netto + cur_demand) > 0.0f) {
-        disp.out_w_rte = 0;
-        disp.stor_ctl_mod = HEMS_CTL_MODE_AUTO;
-
-        if ((cfg->enable_export || cfg->auto_export) && is_single_step &&
-            (bat_netto + pd.sum_consume) > 0.0f && pd.sum_consume < 0.0f) {
-          int32_t bat_cur = (int32_t)lroundf(bat_netto);
-          int32_t bat_feedin =
-              (int32_t)lroundf(0.5f * (bat_netto + pd.sum_consume - ac_cons));
-          if (bat_feedin > bat_cur) {
-            bat_feedin = bat_cur - 1;
-          }
-
-          int32_t tmp_in_w_rte = 0;
-          if (comm_cb &&
-              comm_cb(max_discharge, bat_cur, bat_feedin, eff_interval_min,
-                      &tmp_in_w_rte, comm_ctx) == 0) {
-            /* Community allocation succeeded */
-          } else if (cfg->enable_export) {
-            tmp_in_w_rte =
-                (int32_t)lroundf((rd->sell * (float)bat_feedin) / 2.0f);
-          }
-
-          if (tmp_in_w_rte > 0 && telemetry->pv_power_w < (float)tmp_in_w_rte) {
-            disp.out_w_rte =
-                (int16_t)(tmp_in_w_rte +
-                          (int32_t)lroundf((-rd->consume / -pd.sum_consume) *
-                                           (float)bat_saved));
-            clamp_discharge_power(&disp.out_w_rte, max_discharge);
-            disp.in_w_rte = (int16_t)(-tmp_in_w_rte);
-            disp.stor_ctl_mod = HEMS_CTL_MODE_BOTH;
-          }
-        }
-      } else {
-        disp.out_w_rte = 0;
-        disp.stor_ctl_mod =
-            hold_soc_beneficial ? HEMS_CTL_MODE_OUT : HEMS_CTL_MODE_AUTO;
-      }
-
-      /* Negative/Ultra-Low Rate Forced Charging Override */
-      if (rd->rate < cfg->min_rate && disp.out_w_rte == 0 &&
-          bat_percent < 75.0f) {
-        float scale = 1.0f;
-        if (rd->rate < 0.0f && state->window_min_rate < -1e-6f) {
-          /* Both negative: deeper negative price -> larger ratio in (0, 1] */
-          scale = rd->rate / state->window_min_rate;
-        } else if (rd->buy > 1.0f) {
-          /* Low positive price below min_rate: scale proportionally with buy
-           * weight */
-          scale = rd->buy / 2.0f;
-        }
-        float charge_w = (float)cfg->forced_charging * scale;
-        if (charge_w > 0.0f) {
-          disp.out_w_rte = (int16_t)(-lroundf(charge_w));
-          clamp_charge_power(&disp.out_w_rte, max_charge);
-          disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
-          strncpy(disp.mode_reason, "forced_charge",
-                  sizeof(disp.mode_reason) - 1);
-        }
-      }
-
-      /* Real-Time Max-Grid Import & Oscillation Guard (off == 0 only).
-       * Applies uniformly to both valley grid-charging and forced charging:
-       *  - Immediate switch to Hold-SoC (OUT, 0, 0) if ac_grid_power_w >
-       * max_grid.
-       *  - Subtracts live measured battery charge power to estimate non-battery
-       *    grid import and prevent deterministic self-oscillation.
-       *  - Enforces a cooldown timer + hysteresis band before resuming
-       * charging, plus a deadband to avoid chasing minor load ripple. */
-      if (off == 0) {
-        bool charging_requested = (disp.out_w_rte < 0);
-
-        if (charging_requested && cfg->max_grid > 0) {
-          float max_grid_w = (float)cfg->max_grid;
-          float margin_w = fminf(HEMS_GRID_MARGIN_W, max_grid_w * 0.10f);
-          float hyst_w = fminf(HEMS_GRID_HYST_W, max_grid_w * 0.25f);
-          float min_charge_w =
-              fminf(HEMS_GRID_MIN_CHARGE_W, (hyst_w - margin_w) * 0.8f);
-          if (min_charge_w < 0.0f) {
-            min_charge_w = 0.0f;
-          }
-
-          /* Subtract live measured battery charging power from grid import */
-          float active_charge_w =
-              (telemetry->bat_charge_w > 0.0f) ? telemetry->bat_charge_w : 0.0f;
-          float base_grid_w = telemetry->ac_grid_power_w - active_charge_w;
-          float release_threshold_w = max_grid_w - hyst_w;
-          float target_ceiling_w = max_grid_w - margin_w;
-          float req_charge_w = (float)(-disp.out_w_rte);
-
-          /* Guard against backward system clock jumps */
-          if (state->grid_hold_active &&
-              state->grid_hold_until_epoch >
-                  (telemetry->now_epoch + (time_t)HEMS_GRID_HOLD_COOLDOWN_S)) {
-            state->grid_hold_until_epoch =
-                telemetry->now_epoch + (time_t)HEMS_GRID_HOLD_COOLDOWN_S;
-          }
-
-          /* 1. Hard trip: measured grid import strictly exceeds max_grid */
-          if (telemetry->ac_grid_power_w > max_grid_w) {
+          if (avail_w < min_charge_w) {
             state->grid_hold_active = true;
             state->grid_hold_until_epoch =
                 telemetry->now_epoch + (time_t)HEMS_GRID_HOLD_COOLDOWN_S;
-          }
-          /* 2. Release check while latched in Hold-SoC */
-          else if (state->grid_hold_active) {
-            if (telemetry->now_epoch >= state->grid_hold_until_epoch &&
-                base_grid_w <= release_threshold_w) {
-              state->grid_hold_active = false;
-              state->grid_hold_until_epoch = 0;
-            }
-          }
-
-          if (state->grid_hold_active) {
-            /* Hold SoC: StorCtl_Mod=OUT(2), OutWRte=0, InWRte=0 */
             disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
             disp.out_w_rte = 0;
             disp.in_w_rte = 0;
             strncpy(disp.mode_reason, "grid_guard_hold",
                     sizeof(disp.mode_reason) - 1);
           } else {
-            float avail_w = target_ceiling_w - base_grid_w;
-            float target_charge_w = fminf(req_charge_w, avail_w);
-
-            if (avail_w < min_charge_w) {
-              /* Insufficient headroom: latch Hold-SoC to avoid boundary chatter
-               */
-              state->grid_hold_active = true;
-              state->grid_hold_until_epoch =
-                  telemetry->now_epoch + (time_t)HEMS_GRID_HOLD_COOLDOWN_S;
-              disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
-              disp.out_w_rte = 0;
-              disp.in_w_rte = 0;
-            } else {
-              /* Deadband: keep previous charge command if actively charging,
-               * delta is small, and total import stays safely within max_grid
-               */
-              if (active_charge_w > 0.0f && prev_cmd_w > 0.0f &&
-                  fabsf(target_charge_w - prev_cmd_w) < HEMS_GRID_DEADBAND_W &&
-                  prev_cmd_w <= req_charge_w &&
-                  prev_cmd_w <= (float)max_charge &&
-                  (base_grid_w + prev_cmd_w) <= max_grid_w) {
-                target_charge_w = prev_cmd_w;
-              }
-
-              disp.out_w_rte = (int16_t)(-lroundf(target_charge_w));
-              clamp_charge_power(&disp.out_w_rte, max_charge);
-              disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
-              disp.in_w_rte = 0;
+            if (active_charge_w > 0.0f && prev_cmd_w > 0.0f &&
+                fabsf(target_charge_w - prev_cmd_w) < HEMS_GRID_DEADBAND_W &&
+                prev_cmd_w <= req_charge_w && prev_cmd_w <= (float)max_charge &&
+                (base_grid_w + prev_cmd_w) <= max_grid_w) {
+              target_charge_w = prev_cmd_w;
             }
-          }
-        } else {
-          /* Not grid-charging (or max_grid disabled): clear latch and apply
-           * high household load AUTO assist override */
-          state->grid_hold_active = false;
-          state->grid_hold_until_epoch = 0;
 
-          if (telemetry->ac_grid_power_w > (1.5f * -(float)cfg->max_energy)) {
-            disp.out_w_rte = 0;
+            disp.out_w_rte = (int16_t)(-lroundf(target_charge_w));
+            clamp_charge_power(&disp.out_w_rte, max_charge);
+            disp.stor_ctl_mod = HEMS_CTL_MODE_OUT;
             disp.in_w_rte = 0;
-            disp.stor_ctl_mod = HEMS_CTL_MODE_AUTO;
           }
         }
+      } else {
+        state->grid_hold_active = false;
+        state->grid_hold_until_epoch = 0;
+
+        if (!pd.is_peak &&
+            telemetry->ac_grid_power_w > (1.5f * -(float)cfg->max_energy)) {
+          disp.out_w_rte = 0;
+          disp.in_w_rte = 0;
+          disp.stor_ctl_mod = HEMS_CTL_MODE_AUTO;
+        }
       }
+    }
 
-      /* Off-Peak Heat-Pump DHW Pre-Heating before upcoming peak */
-      if (cfg->enable_heatpump && is_single_step && has_next_peak &&
-          (pd.start_offset - off) > 0 &&
-          telemetry->dhw_setpoint_temp_c > -100.0f) {
-
-        /* If sensor is disconnected (< 5.0C) or shorted (> 85.0C) while
-         * boosted, reset */
+    /* Heat-Pump DHW Control */
+    if (cfg->enable_heatpump && is_single_step) {
+      if (pd.is_peak) {
+        if (telemetry->dhw_setpoint_temp_c > 40.0f) {
+          disp.dhw_update_req = true;
+          disp.dhw_new_setpoint_c = 40.0f;
+        }
+      } else if (has_next_peak && (pd.start_offset - off) > 0 &&
+                 telemetry->dhw_setpoint_temp_c > -100.0f) {
         if ((telemetry->dhw_actual_temp_c < 5.0f ||
              telemetry->dhw_actual_temp_c > 85.0f) &&
             telemetry->dhw_setpoint_temp_c > 40.0f) {
           disp.dhw_update_req = true;
           disp.dhw_new_setpoint_c = 40.0f;
-        }
-        /* Normal Pre-Heating Logic */
-        else if (telemetry->dhw_actual_temp_c > 35.0f &&
-                 telemetry->dhw_actual_temp_c <= 38.0f &&
-                 fabsf(telemetry->dhw_setpoint_temp_c - 40.0f) < 0.05f) {
+        } else if (telemetry->dhw_actual_temp_c > 35.0f &&
+                   telemetry->dhw_actual_temp_c <= 38.0f &&
+                   fabsf(telemetry->dhw_setpoint_temp_c - 40.0f) < 0.05f) {
           disp.dhw_update_req = true;
           disp.dhw_new_setpoint_c =
               roundf((telemetry->dhw_actual_temp_c + 5.5f) * 10.0f) / 10.0f;
@@ -2018,44 +1828,13 @@ int optimizer_compute_schedule(hems_state_t *state,
                              max_charge, max_discharge, &disp);
       if (dg_reason) {
         strncpy(disp.mode_reason, dg_reason, sizeof(disp.mode_reason) - 1);
-        disp.mode_reason[sizeof(disp.mode_reason) - 1] = '\0';
       }
       disp.demand_debt_wh = state->demand_guard.demand_debt_wh;
     }
 
+    disp.mode_reason[sizeof(disp.mode_reason) - 1] = '\0';
     disp.cur_demand_wh = cur_demand;
     state->schedule[slot_idx] = disp;
-
-    if (disp.stor_ctl_mod == HEMS_CTL_MODE_OUT && disp.out_w_rte >= 0) {
-      /* On SunSpec/Fronius, OUT with OutWRte >= 0 caps discharging to live
-       * house deficit (0 W = Hold-SoC) while excess PV still charges. */
-      float net_pv_wh = (slot_weighted_prod + rd->consume) * rem_hour_frac;
-      if (net_pv_wh >= 0.0f) {
-        sim_bat_netto += net_pv_wh;
-      } else {
-        float max_dis_wh = (float)disp.out_w_rte * rem_hour_frac;
-        sim_bat_netto -= fminf(-net_pv_wh, max_dis_wh);
-      }
-    } else if (disp.stor_ctl_mod == HEMS_CTL_MODE_OUT ||
-               disp.stor_ctl_mod == HEMS_CTL_MODE_BOTH) {
-      /* Forced grid charging (OutWRte < 0) or forced grid export (BOTH). */
-      sim_bat_netto += (-(float)disp.out_w_rte * rem_hour_frac);
-    } else if (disp.stor_ctl_mod == HEMS_CTL_MODE_AUTO) {
-      /* In Auto mode, PV covers house load, excess charges, deficit discharges
-       */
-      sim_bat_netto += ((slot_weighted_prod + rd->consume) * rem_hour_frac);
-    }
-
-    if (sim_bat_netto < 0.0f)
-      sim_bat_netto = 0.0f;
-    if (sim_bat_netto > max_cap_wh)
-      sim_bat_netto = max_cap_wh;
-
-    if (is_single_step) {
-      break;
-    }
-    /* For full-horizon runs, subsequent slots evaluate full 60-minute hours */
-    minute = 0;
   }
 
   return 0;

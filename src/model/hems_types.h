@@ -49,6 +49,21 @@ extern "C" {
 #define HEMS_GRID_MIN_CHARGE_W                                                 \
   200.0f /**< Minimum useful throttled charge power [W] */
 
+/* Rolling-horizon Min-Cost Flow (MCF) MPC solver limits & tuning */
+
+/** @brief Graph vertices: N horizon slots + end-of-horizon + source + sink. */
+#define MPC_MAX_NODES (HEMS_BUFFER_SIZE + 3)
+
+/** @brief Max directed residual-graph edges (4 fwd/slot + endpoints, x2). */
+#define MPC_MAX_EDGES ((HEMS_BUFFER_SIZE * 4 + 4) * 2)
+
+/** @brief Per-hour carry tie-breaker [EUR/MWh]: charge late, discharge early.
+ */
+#define MPC_CARRY_EPS_EUR_MWH 0.02f
+
+/** @brief Hard iteration cap for successive shortest augmenting paths. */
+#define MPC_MAX_SSP_ITERS 512
+
 /**
  * @brief SunSpec StorCtl_Mod bitfield modes for inverter battery dispatch.
  */
@@ -82,15 +97,17 @@ typedef struct {
   int32_t max_demand_15m_w; /**< Max 15-min average power [W] */
   float round_trip_eff;     /**< AC/hybrid round-trip efficiency (0.50..1.00) */
   float battery_wear_eur_mwh; /**< Cycle degradation cost [€/MWh] (>= 0.0) */
-  float cheap_band_eur_mwh; /**< Flat-power charging band [€/MWh] (>= 0.0) */
-  float hold_spread_eur_mwh; /**< Min peak-valley spread [€/MWh] for Hold-SoC */
+  float cheap_band_eur_mwh;   /**< Flat-power charging & flex band [€/MWh] */
+  float hold_spread_eur_mwh;  /**< Max price bump [€/MWh] smoothed before
+                                 Hold-SoC */
   int32_t history;         /**< Number of historical weeks to average (1..16) */
   int32_t interval_min;    /**< Control loop interval [min] (0, 5, .. 30) */
   int32_t lookahead_hours; /**< Look-ahead horizon (12..24 h, default 24) */
 
   /* Feature Flags (replaces fragile char* "yes"/"no" comparisons) */
   bool enable_control; /**< Master switch for active Modbus register writes */
-  bool strict_discharging; /**< Proportional vs. sell-weight peak discharging */
+  bool strict_discharging; /**< Cap discharge strictly to predicted deficit vs.
+                              flex headroom */
   bool enable_export;      /**< Force grid export on high SoC */
   bool auto_export; /**< Export only when authorized by energy community API */
   bool enable_simulation;    /**< Multi-peak valley load-shifting simulation */
@@ -188,7 +205,7 @@ typedef struct {
   uint16_t rvrt_tms;   /**< SunSpec register 40369 (InOutWRte_RvrtTms [s]) */
   float rate;          /**< Electricity rate for this slot */
   double saved_wh;     /**< Tracked reserved battery energy [Wh] */
-  float cur_demand_wh; /**< Calculated net demand including overhead [Wh] */
+  float cur_demand_wh; /**< Remaining horizon net deficit [Wh, <= 0] */
   bool is_peak;        /**< True if slot was classified as peak */
 
   /* Heat pump setpoint recommendation */
@@ -254,7 +271,10 @@ typedef struct {
 } hems_state_t;
 
 /**
- * @brief Peak demand slice used for exact marginal valley-to-peak arbitrage.
+ * @brief Peak demand slice used for legacy marginal valley-to-peak arbitrage.
+ *
+ * @note Retained for backwards compatibility; superseded by the rolling-horizon
+ *       Min-Cost Flow solver (`mpc_plan_t`).
  */
 typedef struct {
   float rate;    /**< Raw spot price [EUR/MWh]. */
@@ -262,7 +282,10 @@ typedef struct {
 } arb_peak_slot_t;
 
 /**
- * @brief Valley supply slice used for exact marginal valley-to-peak arbitrage.
+ * @brief Valley supply slice used for legacy marginal valley-to-peak arbitrage.
+ *
+ * @note Retained for backwards compatibility; superseded by the rolling-horizon
+ *       Min-Cost Flow solver (`mpc_plan_t`).
  */
 typedef struct {
   size_t slot_idx;   /**< Ring buffer index. */
@@ -270,6 +293,66 @@ typedef struct {
   float rate;        /**< Raw spot price [EUR/MWh]. */
   float cap_wh;      /**< Max chargeable energy `max_charge_w * hours` [Wh]. */
 } arb_valley_slot_t;
+
+/**
+ * @brief Directed residual-graph edge for the MPC Min-Cost Flow network.
+ *
+ * Edges are inserted in forward/reverse pairs (`fwd` at an even index, `rev` at
+ * `fwd ^ 1`) so residual augmentation updates both directions in O(1).
+ */
+typedef struct {
+  int to;         /**< Destination vertex index (`0 .. MPC_MAX_NODES - 1`) */
+  int next;       /**< Next edge index in adjacency list, or `-1` for end */
+  float cap;      /**< Remaining residual capacity [Wh] */
+  float orig_cap; /**< Initial forward capacity [Wh] (0 for reverse edges) */
+  float cost;     /**< Marginal unit cost [EUR/MWh] (negative for value) */
+} mpc_edge_t;
+
+/**
+ * @brief Static-allocation adjacency-list flow network for horizon MPC.
+ *
+ * Uses zero heap allocations so `mpc_solve_horizon()` runs deterministically on
+ * embedded targets.
+ */
+typedef struct {
+  int head[MPC_MAX_NODES];         /**< Head edge index per vertex (`-1` if
+                                      empty) */
+  mpc_edge_t edges[MPC_MAX_EDGES]; /**< Contiguous edge pool (fwd/rev pairs) */
+  int edge_count;                  /**< Number of allocated directed edges */
+} mpc_graph_t;
+
+/**
+ * @brief Contiguous rolling-horizon inputs and optimal battery dispatch plan.
+ *
+ * Indexed chronologically from the active hour (`0 .. count - 1`) across
+ * midnight boundaries without calendar-day partitioning.
+ */
+typedef struct {
+  int32_t count; /**< Valid contiguous horizon length (`0 .. HEMS_BUFFER_SIZE`)
+                  */
+  float hours[HEMS_BUFFER_SIZE];  /**< Effective slot duration [h]
+                                     (`rem_hour_frac` at slot 0, `1.0` later) */
+  float rate[HEMS_BUFFER_SIZE];   /**< Raw day-ahead spot price [EUR/MWh] */
+  float pv_w[HEMS_BUFFER_SIZE];   /**< Effective PV generation [W] (blended live
+                                     at slot 0, weighted forecast later) */
+  float cons_w[HEMS_BUFFER_SIZE]; /**< Predicted household load [W, <= 0] */
+  float surplus_wh[HEMS_BUFFER_SIZE]; /**< Net PV surplus energy [Wh, >= 0] */
+  float deficit_wh[HEMS_BUFFER_SIZE]; /**< Net household deficit [Wh, >= 0] */
+  float chg_cap_wh[HEMS_BUFFER_SIZE]; /**< Max grid-charge energy [Wh] */
+  float dis_cap_wh[HEMS_BUFFER_SIZE]; /**< Max useful discharge energy [Wh] */
+  float chg_wh[HEMS_BUFFER_SIZE];     /**< Planned grid-charge energy [Wh] */
+  float dis_wh[HEMS_BUFFER_SIZE];     /**< Planned discharge energy [Wh] */
+  float soc_wh[HEMS_BUFFER_SIZE + 1]; /**< Simulated usable battery energy [Wh]
+                                         at slot boundaries (`0 .. count`) */
+} mpc_plan_t;
+
+/**
+ * @brief Slot index and spot price pair used for sorting valley charge tiers.
+ */
+typedef struct {
+  int32_t idx; /**< Horizon slot offset (`0 .. plan->count - 1`) */
+  float rate;  /**< Raw spot price [EUR/MWh] for ascending merit order */
+} mpc_slot_order_t;
 
 /**
  * @brief Optional callback for querying external energy-community export
