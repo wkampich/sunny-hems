@@ -231,6 +231,24 @@ int hems_db_load_bulk(sqlite3 *db, time_t base_epoch, const hems_config_t *cfg,
     sqlite3_finalize(stmt);
   }
 
+  /* 6. Load persisted 15-minute demand guard state */
+  const char *sql_dg =
+      "SELECT bucket_start_epoch, last_sample_epoch, grid_import_ws, "
+      "shave_active, demand_debt_wh FROM demand_guard WHERE id = 1;";
+  if (sqlite3_prepare_v2(db, sql_dg, -1, &stmt, NULL) == SQLITE_OK) {
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+      state->demand_guard.bucket_start_epoch =
+          (time_t)sqlite3_column_int64(stmt, 0);
+      state->demand_guard.last_sample_epoch =
+          (time_t)sqlite3_column_int64(stmt, 1);
+      state->demand_guard.grid_import_ws = sqlite3_column_double(stmt, 2);
+      state->demand_guard.shave_active = (sqlite3_column_int(stmt, 3) != 0);
+      state->demand_guard.demand_debt_wh =
+          (float)sqlite3_column_double(stmt, 4);
+    }
+    sqlite3_finalize(stmt);
+  }
+
   return SQLITE_OK;
 }
 
@@ -351,6 +369,31 @@ int hems_db_save_schedule_atomic(sqlite3 *db, const hems_state_t *state,
   }
   sqlite3_finalize(stmt_guard);
 
+  /* 4. Persist 15-minute demand guard state atomically */
+  const char *sql_dg =
+      "INSERT OR REPLACE INTO demand_guard "
+      "(id, bucket_start_epoch, last_sample_epoch, grid_import_ws, "
+      "shave_active, demand_debt_wh) VALUES (1, ?1, ?2, ?3, ?4, ?5);";
+
+  sqlite3_stmt *stmt_dg = NULL;
+  if (sqlite3_prepare_v2(db, sql_dg, -1, &stmt_dg, NULL) != SQLITE_OK) {
+    (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    return -1;
+  }
+  sqlite3_bind_int64(stmt_dg, 1,
+                     (sqlite3_int64)state->demand_guard.bucket_start_epoch);
+  sqlite3_bind_int64(stmt_dg, 2,
+                     (sqlite3_int64)state->demand_guard.last_sample_epoch);
+  sqlite3_bind_double(stmt_dg, 3, state->demand_guard.grid_import_ws);
+  sqlite3_bind_int(stmt_dg, 4, state->demand_guard.shave_active ? 1 : 0);
+  sqlite3_bind_double(stmt_dg, 5, (double)state->demand_guard.demand_debt_wh);
+  if (sqlite3_step(stmt_dg) != SQLITE_DONE) {
+    sqlite3_finalize(stmt_dg);
+    (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    return -1;
+  }
+  sqlite3_finalize(stmt_dg);
+
   if (sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
     return -1;
   }
@@ -416,4 +459,190 @@ int hems_db_get_current_rate(sqlite3 *db, time_t now_epoch, float *out_rate) {
   }
   sqlite3_finalize(stmt);
   return rc;
+}
+
+/**
+ * @brief Reads persisted 15-minute demand guard state (for 1-minute triggers).
+ */
+int hems_db_get_demand_guard(sqlite3 *db, hems_demand_guard_t *out_dg) {
+  if (!db || !out_dg) {
+    return -1;
+  }
+  memset(out_dg, 0, sizeof(*out_dg));
+  const char *sql =
+      "SELECT bucket_start_epoch, last_sample_epoch, grid_import_ws, "
+      "shave_active, demand_debt_wh FROM demand_guard WHERE id = 1;";
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    return -1;
+  }
+  int rc = -1;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    out_dg->bucket_start_epoch = (time_t)sqlite3_column_int64(stmt, 0);
+    out_dg->last_sample_epoch = (time_t)sqlite3_column_int64(stmt, 1);
+    out_dg->grid_import_ws = sqlite3_column_double(stmt, 2);
+    out_dg->shave_active = (sqlite3_column_int(stmt, 3) != 0);
+    out_dg->demand_debt_wh = (float)sqlite3_column_double(stmt, 4);
+    rc = 0;
+  }
+  sqlite3_finalize(stmt);
+  return rc;
+}
+
+/**
+ * @brief Appends one dispatch decision snapshot to `dispatch_log`.
+ */
+int hems_db_log_dispatch(sqlite3 *db, const hems_telemetry_t *tel,
+                         const hems_dispatch_t *disp, int32_t slot) {
+  if (!db || !tel || !disp) {
+    return -1;
+  }
+
+  static const char *sql =
+      "INSERT OR REPLACE INTO dispatch_log ("
+      "epoch, date, slot, is_peak, mode_reason, stor_ctl_mod, out_w_rte,"
+      "in_w_rte, rvrt_tms, rate, avg_peak_rate, max_profitable_rate,"
+      "shifted_load_wh, cur_demand_wh, bat_soc_pct, bat_netto_wh, saved_wh,"
+      "ac_grid_w, pv_w, pred_pv_w, pred_cons_w, avg15_grid_w, demand_debt_wh"
+      ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);";
+
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+    return -1;
+  }
+
+  struct tm lt;
+  localtime_r(&tel->now_epoch, &lt);
+  char date_buf[20];
+  strftime(date_buf, sizeof(date_buf), "%Y-%m-%d %H:%M:%S", &lt);
+
+  sqlite3_bind_int64(st, 1, (sqlite3_int64)tel->now_epoch);
+  sqlite3_bind_text(st, 2, date_buf, -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(st, 3, slot);
+  sqlite3_bind_int(st, 4, disp->is_peak ? 1 : 0);
+  sqlite3_bind_text(st, 5, disp->mode_reason[0] ? disp->mode_reason : "auto",
+                    -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(st, 6, (int)disp->stor_ctl_mod);
+  sqlite3_bind_int(st, 7, disp->out_w_rte);
+  sqlite3_bind_int(st, 8, disp->in_w_rte);
+  sqlite3_bind_int(st, 9, disp->rvrt_tms);
+  sqlite3_bind_double(st, 10, disp->rate);
+  sqlite3_bind_double(st, 11, disp->avg_peak_rate);
+  sqlite3_bind_double(st, 12, disp->max_profitable_rate);
+  sqlite3_bind_double(st, 13, disp->shifted_load_wh);
+  sqlite3_bind_double(st, 14, disp->cur_demand_wh);
+  sqlite3_bind_double(st, 15, tel->bat_soc_pct);
+  sqlite3_bind_double(st, 16, tel->bat_netto_wh);
+  sqlite3_bind_double(st, 17, disp->saved_wh);
+  sqlite3_bind_double(st, 18, tel->ac_grid_power_w);
+  sqlite3_bind_double(st, 19, tel->pv_power_w);
+  sqlite3_bind_double(st, 20, disp->pred_pv_w);
+  sqlite3_bind_double(st, 21, disp->pred_cons_w);
+  sqlite3_bind_double(st, 22, disp->avg15_grid_w);
+  sqlite3_bind_double(st, 23, disp->demand_debt_wh);
+
+  int rc = (sqlite3_step(st) == SQLITE_DONE) ? 0 : -1;
+  sqlite3_finalize(st);
+  return rc;
+}
+
+/**
+ * @brief Exports the previous local day's `dispatch_log` rows as CSV into
+ * `<db_dir>/dispatch_log_YYYY-MM-DD.txt` atomically, then prunes rows > 30d.
+ */
+int hems_db_export_dispatch_log_csv(sqlite3 *db, const char *db_path,
+                                    time_t now_epoch) {
+  if (!db || !db_path) {
+    return -1;
+  }
+
+  /* Previous local calendar day (YYYY-MM-DD); -43200s is DST-safe at 00:00 */
+  time_t prev_day = now_epoch - 43200;
+  struct tm lt;
+  localtime_r(&prev_day, &lt);
+  char yday[16];
+  strftime(yday, sizeof(yday), "%Y-%m-%d", &lt);
+
+  /* Derive directory of db_path (same folder as solar.sqlite) */
+  char dir_buf[256];
+  const char *slash = strrchr(db_path, '/');
+  if (slash) {
+    size_t len = (size_t)(slash - db_path);
+    if (len >= sizeof(dir_buf)) {
+      len = sizeof(dir_buf) - 1;
+    }
+    memcpy(dir_buf, db_path, len);
+    dir_buf[len] = '\0';
+  } else {
+    strcpy(dir_buf, ".");
+  }
+
+  char final_path[320];
+  char tmp_path[336];
+  snprintf(final_path, sizeof(final_path), "%s/dispatch_log_%s.txt", dir_buf,
+           yday);
+  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
+
+  FILE *fp = fopen(tmp_path, "w");
+  if (!fp) {
+    return -1;
+  }
+
+  fprintf(fp,
+          "epoch,date,slot,is_peak,mode_reason,stor_ctl_mod,out_w_rte,"
+          "in_w_rte,rvrt_tms,rate,avg_peak_rate,max_profitable_rate,"
+          "shifted_load_wh,cur_demand_wh,bat_soc_pct,bat_netto_wh,saved_wh,"
+          "ac_grid_w,pv_w,pred_pv_w,pred_cons_w,avg15_grid_w,demand_debt_wh\n");
+
+  static const char *sql =
+      "SELECT epoch,date,slot,is_peak,mode_reason,stor_ctl_mod,out_w_rte,"
+      "in_w_rte,rvrt_tms,rate,avg_peak_rate,max_profitable_rate,"
+      "shifted_load_wh,cur_demand_wh,bat_soc_pct,bat_netto_wh,saved_wh,"
+      "ac_grid_w,pv_w,pred_pv_w,pred_cons_w,avg15_grid_w,demand_debt_wh "
+      "FROM dispatch_log WHERE date LIKE ? || '%' ORDER BY epoch ASC;";
+
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+    fclose(fp);
+    remove(tmp_path);
+    return -1;
+  }
+
+  sqlite3_bind_text(st, 1, yday, -1, SQLITE_TRANSIENT);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    const char *d_txt = (const char *)sqlite3_column_text(st, 1);
+    const char *r_txt = (const char *)sqlite3_column_text(st, 4);
+    fprintf(fp,
+            "%lld,%s,%d,%d,%s,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.1f,%.1f,"
+            "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
+            (long long)sqlite3_column_int64(st, 0), d_txt ? d_txt : "",
+            sqlite3_column_int(st, 2), sqlite3_column_int(st, 3),
+            r_txt ? r_txt : "auto", sqlite3_column_int(st, 5),
+            sqlite3_column_int(st, 6), sqlite3_column_int(st, 7),
+            sqlite3_column_int(st, 8), sqlite3_column_double(st, 9),
+            sqlite3_column_double(st, 10), sqlite3_column_double(st, 11),
+            sqlite3_column_double(st, 12), sqlite3_column_double(st, 13),
+            sqlite3_column_double(st, 14), sqlite3_column_double(st, 15),
+            sqlite3_column_double(st, 16), sqlite3_column_double(st, 17),
+            sqlite3_column_double(st, 18), sqlite3_column_double(st, 19),
+            sqlite3_column_double(st, 20), sqlite3_column_double(st, 21),
+            sqlite3_column_double(st, 22));
+  }
+  sqlite3_finalize(st);
+  fclose(fp);
+
+  if (rename(tmp_path, final_path) != 0) {
+    remove(tmp_path);
+    return -1;
+  }
+
+  /* Prune dispatch_log entries older than 30 days */
+  sqlite3_stmt *prune = NULL;
+  if (sqlite3_prepare_v2(db, "DELETE FROM dispatch_log WHERE epoch < ?;", -1,
+                         &prune, NULL) == SQLITE_OK) {
+    sqlite3_bind_int64(prune, 1, (sqlite3_int64)(now_epoch - 30 * 86400));
+    sqlite3_step(prune);
+    sqlite3_finalize(prune);
+  }
+  return 0;
 }

@@ -74,34 +74,28 @@ typedef struct {
 
   /* Economic & Prediction Parameters */
   int32_t forecast_weight; /**< Solar forecast weight factor [0..200 %] */
-  int32_t forced_charging; /**< Base power for negative/low-price forced
-                              charging [W] */
+  int32_t forced_charging; /**< Base for neg./low-price forced charging [W] */
   float min_rate;          /**< Threshold rate for forced charging (negative) */
   float max_avg;           /**< Upper cap on median rate threshold */
-  int32_t
-      max_energy; /**< Plausibility floor for historical load [Wh, negative] */
-  int32_t max_grid;     /**< Maximum Grid import on forced loading [W, positive,
-                           0=off] */
-  float round_trip_eff;       /* AC/hybrid round-trip efficiency (0.50..1.00) */
-  float battery_wear_eur_mwh; /* Cycle degradation cost [EUR/MWh] (>= 0.0) */
-  float cheap_band_eur_mwh;   /* Flat-power charging band [EUR/MWh] (>= 0.0) */
-  float hold_spread_eur_mwh;  /* Min peak-valley spread [EUR/MWh] for Hold-SoC */
-  int32_t history;      /**< Number of historical weeks to average (1..16) */
-  int32_t interval_min; /**< Control loop sub-hour interval [min] (0, 5, 10, 15,
-                           20, 30) */
-  int32_t lookahead_hours; /**< Active look-ahead horizon (12..24 hours, default
-                              24) */
+  int32_t max_energy;      /**< Floor for historical load [Wh, negative] */
+  int32_t max_grid;        /**< Max forced loading [W, positive, 0=off] */
+  int32_t max_demand_15m_w; /**< Max 15-min average power [W] */
+  float round_trip_eff;     /**< AC/hybrid round-trip efficiency (0.50..1.00) */
+  float battery_wear_eur_mwh; /**< Cycle degradation cost [€/MWh] (>= 0.0) */
+  float cheap_band_eur_mwh; /**< Flat-power charging band [€/MWh] (>= 0.0) */
+  float hold_spread_eur_mwh; /**< Min peak-valley spread [€/MWh] for Hold-SoC */
+  int32_t history;         /**< Number of historical weeks to average (1..16) */
+  int32_t interval_min;    /**< Control loop interval [min] (0, 5, .. 30) */
+  int32_t lookahead_hours; /**< Look-ahead horizon (12..24 h, default 24) */
 
   /* Feature Flags (replaces fragile char* "yes"/"no" comparisons) */
   bool enable_control; /**< Master switch for active Modbus register writes */
-  bool strict_discharging; /**< Proportional vs. sell-weighted peak discharging
-                            */
+  bool strict_discharging; /**< Proportional vs. sell-weight peak discharging */
   bool enable_export;      /**< Force grid export on high SoC */
   bool auto_export; /**< Export only when authorized by energy community API */
   bool enable_simulation;    /**< Multi-peak valley load-shifting simulation */
   bool enable_heatpump;      /**< Home Assistant DHW heat-pump pre-heating */
-  bool compat_legacy_bounds; /**< Reproduce legacy SQL (from, to] boundary
-                                behavior */
+  bool compat_legacy_bounds; /**< legacy SQL (from, to] boundary behavior */
 } hems_config_t;
 
 /**
@@ -172,6 +166,8 @@ typedef struct {
   float ac_grid_power_w; /**< Current grid meter power [W] (+import, -export) */
   float bat_charge_w;    /**< Current battery charging power [W, >= 0] from
                             flow_w[0] */
+  float bat_discharge_w; /**< Current battery discharging power [W, >= 0] from
+                            flow_w[0] */
 
   /* Optional Home Assistant DHW telemetry */
   float
@@ -198,6 +194,17 @@ typedef struct {
   /* Heat pump setpoint recommendation */
   bool dhw_update_req; /**< True if heat-pump DHW setpoint should be updated */
   float dhw_new_setpoint_c; /**< Recommended DHW temperature setpoint [deg C] */
+
+  /* Offline verification / dispatch_log diagnostics */
+  char mode_reason[24]; /**< Decision tag (e.g. 'valley_charge', 'demand_shave')
+                         */
+  float avg_peak_rate;  /**< Target peak rate used for gating [EUR/MWh] */
+  float max_profitable_rate; /**< (avg_peak_rate - wear) * rte [EUR/MWh] */
+  float shifted_load_wh;     /**< Multi-valley shifted load [Wh] */
+  float pred_pv_w;           /**< Weighted PV forecast for this slot [W] */
+  float pred_cons_w;         /**< Predicted household load for this slot [W] */
+  float avg15_grid_w;   /**< Current 15-min bucket average grid import [W] */
+  float demand_debt_wh; /**< Remaining shaved battery debt [Wh] */
 } hems_dispatch_t;
 
 /**
@@ -208,6 +215,18 @@ typedef struct {
                                                    0..23][recency 0..N-1] */
   uint8_t count[7][24]; /**< Valid sample count per (weekday, hour) */
 } hems_load_history_t;
+
+/**
+ * @brief 15-minute average grid import cap state (persisted in SQLite).
+ */
+typedef struct {
+  time_t
+      bucket_start_epoch; /**< Wall-clock 15-min boundary: now - (now % 900) */
+  time_t last_sample_epoch; /**< Timestamp of last 1-min integration */
+  double grid_import_ws;    /**< Accumulated grid import [Watt-seconds] */
+  bool shave_active;        /**< Hysteresis latch for active peak shaving */
+  float demand_debt_wh; /**< Battery Wh discharged by shaving, pending refill */
+} hems_demand_guard_t;
 
 /**
  * @brief Complete in-memory state for the 48-hour HEMS optimization pipeline.
@@ -229,7 +248,28 @@ typedef struct {
   bool grid_hold_active;        /**< True while latched in max-grid Hold-SoC */
   time_t grid_hold_until_epoch; /**< Earliest UTC epoch to release Hold-SoC
                                    latch */
+
+  /* Persisted 15-minute rolling-bucket demand guard state */
+  hems_demand_guard_t demand_guard;
 } hems_state_t;
+
+/**
+ * @brief Peak demand slice used for exact marginal valley-to-peak arbitrage.
+ */
+typedef struct {
+  float rate;    /**< Raw spot price [EUR/MWh]. */
+  float need_wh; /**< Predicted uncovered net deficit [Wh]. */
+} arb_peak_slot_t;
+
+/**
+ * @brief Valley supply slice used for exact marginal valley-to-peak arbitrage.
+ */
+typedef struct {
+  size_t slot_idx;   /**< Ring buffer index. */
+  size_t orig_order; /**< Chronological position for tie-breaking. */
+  float rate;        /**< Raw spot price [EUR/MWh]. */
+  float cap_wh;      /**< Max chargeable energy `max_charge_w * hours` [Wh]. */
+} arb_valley_slot_t;
 
 /**
  * @brief Optional callback for querying external energy-community export

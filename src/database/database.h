@@ -175,6 +175,40 @@ bool hems_db_has_future_rates(sqlite3 *db, time_t base_epoch,
  */
 int hems_db_get_current_rate(sqlite3 *db, time_t now_epoch, float *out_rate);
 
+/**
+ * @brief Retrieves the persisted 15-minute rolling-bucket demand guard state.
+ *
+ * @param db     Open SQLite handle.
+ * @param out_dg Output demand guard struct.
+ * @return 0 on success, -1 if no row exists or on SQLite error.
+ */
+int hems_db_get_demand_guard(sqlite3 *db, hems_demand_guard_t *out_dg);
+
+/**
+ * @brief Appends one dispatch decision snapshot to `dispatch_log`.
+ *
+ * @param db   Open SQLite handle.
+ * @param tel  Live plant telemetry snapshot.
+ * @param disp Active dispatch command and optimizer diagnostics.
+ * @param slot Current 48h ring buffer slot index (`0..47`).
+ * @return 0 on success, -1 on SQLite error.
+ */
+int hems_db_log_dispatch(sqlite3 *db, const hems_telemetry_t *tel,
+                         const hems_dispatch_t *disp, int32_t slot);
+
+/**
+ * @brief Exports the previous local day's `dispatch_log` rows as CSV into
+ * `<db_dir>/dispatch_log_YYYY-MM-DD.txt` atomically, then prunes rows > 30d.
+ *
+ * @param db        Open SQLite handle.
+ * @param db_path   File path of the SQLite database (used to derive output
+ * dir).
+ * @param now_epoch Current UTC epoch (typically invoked at local 00:00).
+ * @return 0 on success, -1 on file or SQLite error.
+ */
+int hems_db_export_dispatch_log_csv(sqlite3 *db, const char *db_path,
+                                    time_t now_epoch);
+
 #ifdef __cplusplus
 }
 #endif

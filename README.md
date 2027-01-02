@@ -26,8 +26,8 @@ The system features an atomic SQLite persistence layer, a native FastCGI control
 
 * **Model Predictive Control (MPC):** Computes an optimized 48-hour rolling horizon schedule, automatically identifying high-price peak periods, gating grid charging by configurable round-trip efficiency (`roundTripEff`) and battery wear (`batteryWear`), allocating valley charging and peak discharging by merit-order price tiers (`cheapBand`, `strict`), and preserving stored energy via off-peak Hold-SoC (`holdSpread`) across multi-valley shifts.
 * **SunSpec Modbus TCP Driver:** Directly communicates with Fronius GEN24 and Symo Hybrid inverters to read DC string telemetry, battery State of Charge (SoC), and write active storage control modes (`StorCtl_Mod`, `OutWRte`, `InWRte`, `RvrtTms`).
-* **Grid Import Protection & Oscillation Guard:** Evaluates real-time grid import (`P_Grid`) every minute and immediately switches from valley or forced grid charging to Hold-SoC (`StorCtl_Mod=OUT`, `OutWRte=0`, `InWRte=0`) when import exceeds `maxGrid` (default `8000 W`). Subtracts live battery charging power (`P_Akku`), enforces a 3-minute cooldown latch persisted in SQLite, and applies hysteresis and power deadbanding to prevent minute-to-minute oscillation.
-* **Atomic Telemetry & Web Dashboard:** Exports telemetry and schedule states into an atomic JavaScript file (`energy_data.js`) every minute, ensuring zero partial reads by the Nginx web server.
+* **Grid Import Protection & 15-Min Demand Guard:** Evaluates real-time grid import (`P_Grid`) every minute, switching valley/forced grid charging to Hold-SoC (`StorCtl_Mod=OUT`, `OutWRte=0`, `InWRte=0`) with a 3-minute cooldown latch and hysteresis when import exceeds `maxGrid`, while a persisted 15-minute rolling-bucket `demand_guard` provides all-day battery peak shaving and low-load capacity compensation.
+* **Atomic Telemetry, Web Dashboard & Offline Audit Log:** Exports live telemetry and schedule states into an atomic JavaScript file (`energy_data.js`) every minute, logs every dispatch decision and optimizer diagnostic to `dispatch_log`, and atomically exports the previous day as CSV (`dispatch_log_YYYY-MM-DD.txt`) at midnight.
 * **Manual Overrides & CGI Control:** Supports real-time web dashboard overrides (`hold_soc`, `force_charge`, `force_discharge`) via a secure C-based FastCGI endpoint (`hems_control.cgi`). Active manual overrides always bypass the automated `maxGrid` guard.
 * **Home Assistant & Heat-Pump Integration:** Automatically modulates domestic hot water (DHW) heat-pump temperature setpoints to pre-heat during cheap/solar-surplus hours and reset during grid peak pricing.
 * **Energy Community & InfluxDB Support:** Integrates with external energy community allocation APIs and pushes real-time time-series telemetry to InfluxDB.
@@ -193,6 +193,44 @@ CREATE TABLE grid_guard (
     hold_until_epoch INTEGER NOT NULL DEFAULT 0
 );
 
+-- Persisted 15-minute rolling-bucket demand guard state
+CREATE TABLE demand_guard (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    bucket_start_epoch INTEGER NOT NULL DEFAULT 0,
+    last_sample_epoch  INTEGER NOT NULL DEFAULT 0,
+    grid_import_ws     REAL    NOT NULL DEFAULT 0.0,
+    shave_active       INTEGER NOT NULL DEFAULT 0,
+    demand_debt_wh     REAL    NOT NULL DEFAULT 0.0
+);
+
+-- Offline verification log (exported daily at 00:00 to dispatch_log_YYYY-MM-DD.txt)
+CREATE TABLE dispatch_log (
+    epoch               INTEGER PRIMARY KEY,
+    date                TEXT NOT NULL,
+    slot                INTEGER NOT NULL,
+    is_peak             INTEGER NOT NULL,
+    mode_reason         TEXT NOT NULL,
+    stor_ctl_mod        INTEGER NOT NULL,
+    out_w_rte           INTEGER NOT NULL,
+    in_w_rte            INTEGER NOT NULL,
+    rvrt_tms            INTEGER NOT NULL,
+    rate                REAL,
+    avg_peak_rate       REAL,
+    max_profitable_rate REAL,
+    shifted_load_wh     REAL,
+    cur_demand_wh       REAL,
+    bat_soc_pct         REAL,
+    bat_netto_wh        REAL,
+    saved_wh            REAL,
+    ac_grid_w           REAL,
+    pv_w                REAL,
+    pred_pv_w           REAL,
+    pred_cons_w         REAL,
+    avg15_grid_w        REAL,
+    demand_debt_wh      REAL
+);
+CREATE INDEX idx_dispatch_log_date ON dispatch_log(date);
+
 -- Detected electricity peak pricing windows
 CREATE TABLE peak (
     id    INTEGER PRIMARY KEY,
@@ -317,6 +355,7 @@ minHourlyRate: -5             # Spot market rate threshold (ct/kWh) below which 
 maxAverageRate: 150.0         # Upper safety cap applied to the calculated window median electricity rate
 maxEnergy: -3000              # Plausibility floor limit for historical household load consumption in Wh (parsed as negative)
 maxGrid: 8000                 # Maximum allowed grid import in Watts during grid/forced charging before switching to Hold-SoC (default: 8000, 0 = disabled)
+maxDemand15m: 9000            # Maximum 15-minute average grid import in Watts for all-day battery peak shaving (default: 9000, 0 = disabled)
 roundTripEff: 0.85            # Battery/inverter AC round-trip efficiency (0.50 to 1.00, default: 0.85)
 batteryWear: 25.0             # Battery degradation / cycle cost floor in EUR/MWh (25.0 = 2.5 ct/kWh, 0 = disabled)
 cheapBand: 5.0                # Spot price band in EUR/MWh (5.0 = 0.5 ct/kWh) for tiered merit-order charging/discharging

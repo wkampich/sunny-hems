@@ -104,6 +104,7 @@ void hems_config_init_defaults(hems_config_t *cfg, hems_endpoints_t *ep) {
   cfg->min_soc = HEMS_DEFAULT_MIN_SOC;
   cfg->max_energy = HEMS_DEFAULT_MAX_ENERGY;
   cfg->max_grid = HEMS_DEFAULT_MAX_GRID_W;
+  cfg->max_demand_15m_w = 9000;
   cfg->round_trip_eff = HEMS_DEFAULT_ROUND_TRIP_EFF;
   cfg->battery_wear_eur_mwh = HEMS_DEFAULT_BATTERY_WEAR_EUR_MWH;
   cfg->cheap_band_eur_mwh = HEMS_DEFAULT_CHEAP_BAND_EUR_MWH;
@@ -156,8 +157,8 @@ static bool is_yes(const char *val) {
  *
  * Keeps `*dest` unchanged and logs an error on invalid or out-of-range input.
  */
-static void parse_clamped_float(const char *key, const char *val,
-                                float min_val, float max_val, float *dest) {
+static void parse_clamped_float(const char *key, const char *val, float min_val,
+                                float max_val, float *dest) {
   char *endptr = NULL;
   float parsed = strtof(val, &endptr);
   if (endptr != val && *endptr == '\0' && isfinite(parsed) &&
@@ -306,6 +307,16 @@ int hems_config_load_yaml(const char *path, hems_config_t *cfg,
           } else {
             LOGERR("Invalid maxGrid '%s', keeping default %d", val,
                    cfg->max_grid);
+          }
+        } else if (!strcmp(current_key, "maxDemand15m")) {
+          char *endptr = NULL;
+          long parsed = strtol(val, &endptr, 10);
+          if (endptr != val && *endptr == '\0' && parsed >= 0 &&
+              parsed <= INT32_MAX) {
+            cfg->max_demand_15m_w = (int32_t)parsed; /* 0 = disabled */
+          } else {
+            LOGERR("Invalid maxDemand15m '%s', keeping default %d", val,
+                   cfg->max_demand_15m_w);
           }
         } else if (!strcmp(current_key, "roundTripEff")) {
           parse_clamped_float("roundTripEff", val, 0.50f, 1.00f,

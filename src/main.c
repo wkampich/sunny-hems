@@ -154,6 +154,11 @@ int main(int argc, char *argv[]) {
                                      flow_sums_wh) == SQLITE_OK) {
       hems_service_push_influx_energy(&ep, est_wh, flow_sums_wh);
     }
+    if (hour == 0) {
+      if (hems_db_export_dispatch_log_csv(db, SQLITE_DB, now) == 0) {
+        LOGINF("%s", "Exported previous day dispatch_log CSV.");
+      }
+    }
   }
 
   /* ------------------------------------------------------------------ *
@@ -250,7 +255,8 @@ int main(int argc, char *argv[]) {
       override_pending || override_expired || override_keepalive;
 
   if (!has_manual_override && !override_event && !is_interval && !is_stale &&
-      !rates_updated && telemetry_ok && cfg.max_grid > 0) {
+      !rates_updated && telemetry_ok &&
+      (cfg.max_grid > 0 || cfg.max_demand_15m_w > 0)) {
     bool hold_active = false;
     time_t hold_until = 0;
     (void)hems_db_get_grid_guard(db, &hold_active, &hold_until);
@@ -263,16 +269,27 @@ int main(int argc, char *argv[]) {
     float hyst_w = fminf(HEMS_GRID_HYST_W, max_grid_w * 0.25f);
     float base_grid_w = ac_pwr_w - flow_w[0];
 
-    if (ac_pwr_w > max_grid_w && has_disp && cur_disp.out_w_rte < 0) {
-      LOGWRN("Grid import %.0f W > maxGrid %d W: triggering Hold-SoC", ac_pwr_w,
-             cfg.max_grid);
-      grid_guard_event = true;
-    } else if (hold_active && now >= hold_until &&
-               base_grid_w <= (max_grid_w - hyst_w)) {
-      LOGINF(
-          "Grid guard cooldown complete (base %.0f W <= %.0f W): re-evaluating",
-          base_grid_w, max_grid_w - hyst_w);
-      grid_guard_event = true;
+    if (cfg.max_grid > 0) {
+      if (ac_pwr_w > max_grid_w && has_disp && cur_disp.out_w_rte < 0) {
+        LOGWRN("Grid import %.0f W > maxGrid %d W: triggering Hold-SoC",
+               ac_pwr_w, cfg.max_grid);
+        grid_guard_event = true;
+      } else if (hold_active && now >= hold_until &&
+                 base_grid_w <= (max_grid_w - hyst_w)) {
+        LOGINF("Grid guard cooldown complete (base %.0f W <= %.0f W): "
+               "re-evaluating",
+               base_grid_w, max_grid_w - hyst_w);
+        grid_guard_event = true;
+      }
+    }
+
+    if (!grid_guard_event && cfg.max_demand_15m_w > 0) {
+      hems_demand_guard_t dg = {0};
+      (void)hems_db_get_demand_guard(db, &dg);
+      if (ac_pwr_w > (float)(cfg.max_demand_15m_w - 400) || dg.shave_active ||
+          dg.demand_debt_wh > 10.0f) {
+        grid_guard_event = true;
+      }
     }
   }
 
@@ -288,6 +305,7 @@ int main(int argc, char *argv[]) {
                             .pv_power_w = mb_tel.pv_sum_w,
                             .ac_grid_power_w = ac_pwr_w,
                             .bat_charge_w = flow_w[0],
+                            .bat_discharge_w = flow_w[1],
                             .dhw_actual_temp_c = -999.0f,
                             .dhw_setpoint_temp_c = -999.0f};
 
@@ -398,9 +416,14 @@ int main(int argc, char *argv[]) {
       } else {
         active.rvrt_tms = 60;
       }
+      strncpy(active.mode_reason, "override", sizeof(active.mode_reason) - 1);
+      active.mode_reason[sizeof(active.mode_reason) - 1] = '\0';
       LOGINF("Active override mode='%s' requested=%d W rvrt=%u s", ovr_mode,
              active.out_w_rte, (unsigned)active.rvrt_tms);
     }
+
+    (void)hems_db_log_dispatch(db, &tel, &active,
+                               (int32_t)hems_epoch_to_slot(base_epoch));
 
     int mb_rc = hems_modbus_write_dispatch(ep.modbus_ip, ep.modbus_port,
                                            &active, cfg.enable_control);
@@ -446,8 +469,7 @@ int main(int argc, char *argv[]) {
    * 6. EVERY MINUTE: Atomic export of `energy_data.js`                 *
    * ------------------------------------------------------------------ */
   if (ep.dashboard_enabled && EXPORT_PATH) {
-    (void)hems_export_dashboard_js(db, EXPORT_PATH, cfg.t_wh_bat,
-                                   cfg.min_soc);
+    (void)hems_export_dashboard_js(db, EXPORT_PATH, cfg.t_wh_bat, cfg.min_soc);
   }
 
   /* Clean up */

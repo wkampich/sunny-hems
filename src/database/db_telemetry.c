@@ -149,6 +149,49 @@ int hems_db_init_schema(sqlite3 *db) {
     return rc;
   }
 
+  const char *ddl_ext =
+      "CREATE TABLE IF NOT EXISTS demand_guard ("
+      "    id                 INTEGER PRIMARY KEY CHECK (id = 1),"
+      "    bucket_start_epoch INTEGER NOT NULL DEFAULT 0,"
+      "    last_sample_epoch  INTEGER NOT NULL DEFAULT 0,"
+      "    grid_import_ws     REAL    NOT NULL DEFAULT 0.0,"
+      "    shave_active       INTEGER NOT NULL DEFAULT 0,"
+      "    demand_debt_wh     REAL    NOT NULL DEFAULT 0.0"
+      ");"
+      "INSERT OR IGNORE INTO demand_guard (id) VALUES (1);"
+      "CREATE TABLE IF NOT EXISTS dispatch_log ("
+      "    epoch               INTEGER PRIMARY KEY,"
+      "    date                TEXT NOT NULL,"
+      "    slot                INTEGER NOT NULL,"
+      "    is_peak             INTEGER NOT NULL,"
+      "    mode_reason         TEXT NOT NULL,"
+      "    stor_ctl_mod        INTEGER NOT NULL,"
+      "    out_w_rte           INTEGER NOT NULL,"
+      "    in_w_rte            INTEGER NOT NULL,"
+      "    rvrt_tms            INTEGER NOT NULL,"
+      "    rate                REAL,"
+      "    avg_peak_rate       REAL,"
+      "    max_profitable_rate REAL,"
+      "    shifted_load_wh     REAL,"
+      "    cur_demand_wh       REAL,"
+      "    bat_soc_pct         REAL,"
+      "    bat_netto_wh        REAL,"
+      "    saved_wh            REAL,"
+      "    ac_grid_w           REAL,"
+      "    pv_w                REAL,"
+      "    pred_pv_w           REAL,"
+      "    pred_cons_w         REAL,"
+      "    avg15_grid_w        REAL,"
+      "    demand_debt_wh      REAL"
+      ");"
+      "CREATE INDEX IF NOT EXISTS idx_dispatch_log_date ON "
+      "dispatch_log(date);";
+
+  rc = sqlite3_exec(db, ddl_ext, NULL, NULL, NULL);
+  if (rc != SQLITE_OK) {
+    return rc;
+  }
+
   sqlite3_stmt *stmt = NULL;
   bool has_pending = false;
   if (sqlite3_prepare_v2(db,

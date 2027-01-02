@@ -26,8 +26,8 @@ Das System verfügt über eine atomare SQLite-Persistenzschicht, einen nativen F
 
 * **Model Predictive Control (MPC):** Berechnet einen optimierten rollierenden 48-Stunden-Horizont, identifiziert automatisch Hochpreis-Spitzenzeiten, prüft Netzladungen gegen konfigurierbare Wirkungsgrad- (`roundTripEff`) und Batterieverschleiß-Grenzen (`batteryWear`), verteilt Tal-Ladung und Spitzen-Entladung nach Merit-Order-Preisstufen (`cheapBand`, `strict`) und hält gespeicherte Energie bei Multi-Tal-Verschiebungen per Hold-SoC (`holdSpread`) zurück.
 * **SunSpec Modbus TCP Treiber:** Kommuniziert direkt mit Fronius GEN24 und Symo Hybrid Wechselrichtern, um DC-String-Telemetrie, Batterie-Ladezustand (SoC) zu lesen und aktive Speichersteuerungsmodi zu schreiben (`StorCtl_Mod`, `OutWRte`, `InWRte`, `RvrtTms`).
-* **Netzimport-Schutz & Oszillationsschutz:** Bewertet jede Minute den Echtzeit-Netzimport (`P_Grid`) und schaltet sofort von Tal- oder Zwangsladung auf Hold-SoC (`StorCtl_Mod=OUT`, `OutWRte=0`, `InWRte=0`) um, wenn der Import `maxGrid` (Standard `8000 W`) überschreitet. Subtrahiert die Live-Batterieleistung (`P_Akku`), erzwingt eine 3-minütige Sperre (in SQLite persistiert) und wendet Hysterese sowie Leistungs-Totbänder an, um minutengenaue Oszillation zu verhindern.
-* **Atomare Telemetrie & Web-Dashboard:** Exportiert Telemetrie- und Zeitplandaten jede Minute in eine atomare JavaScript-Datei (`energy_data.js`), um partielle Lesezugriffe durch den Nginx-Webserver zu vermeiden.
+* **Netzimport-Schutz & 15-Min-Lastwächter:** Bewertet jede Minute den Echtzeit-Netzimport (`P_Grid`), schaltet Tal-/Zwangsladung bei Überschreitung von `maxGrid` mit 3-minütiger Sperre und Hysterese auf Hold-SoC um, und nutzt einen persistierten 15-Minuten-Lastwächter (`demand_guard`) für ganztägige Batterie-Spitzenlastkappung mit anschließender Niedriglast-Kompensation.
+* **Atomare Telemetrie, Web-Dashboard & Offline-Audit-Log:** Exportiert Live-Telemetrie und Zeitplandaten jede Minute atomar in `energy_data.js`, protokolliert jede Dispatch-Entscheidung samt Optimierer-Diagnose in `dispatch_log` und exportiert den Vortag um Mitternacht atomar als CSV (`dispatch_log_YYYY-MM-DD.txt`).
 * **Manuelle Overrides & CGI-Steuerung:** Unterstützt Echtzeit-Web-Dashboard-Overrides (`hold_soc`, `force_charge`, `force_discharge`) über einen sicheren C-basierten FastCGI-Endpunkt (`hems_control.cgi`). Aktive manuelle Overrides umgehen immer den automatisierten `maxGrid`-Schutz.
 * **Home Assistant & Wärmepumpen-Integration:** Moduliert automatisch die Solltemperatur der Warmwasser-Wärmepumpe, um in günstigen/Solarüberschuss-Zeiten vorzuheizen und bei Netz-Spitzenpreisen zurückzusetzen.
 * **Energie-Community & InfluxDB-Unterstützung:** Integriert externe Energie-Community-Allokations-APIs und pusht Echtzeit-Zeitreihentelemetrie an InfluxDB.
@@ -193,6 +193,44 @@ CREATE TABLE grid_guard (
     hold_until_epoch INTEGER NOT NULL DEFAULT 0
 );
 
+-- Persistierter 15-Minuten-Lastwächter (Spitzenlastkappung & Kompensation)
+CREATE TABLE demand_guard (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    bucket_start_epoch INTEGER NOT NULL DEFAULT 0,
+    last_sample_epoch  INTEGER NOT NULL DEFAULT 0,
+    grid_import_ws     REAL    NOT NULL DEFAULT 0.0,
+    shave_active       INTEGER NOT NULL DEFAULT 0,
+    demand_debt_wh     REAL    NOT NULL DEFAULT 0.0
+);
+
+-- Offline-Verifikationslog (täglicher CSV-Export um 00:00 nach dispatch_log_YYYY-MM-DD.txt)
+CREATE TABLE dispatch_log (
+    epoch               INTEGER PRIMARY KEY,
+    date                TEXT NOT NULL,
+    slot                INTEGER NOT NULL,
+    is_peak             INTEGER NOT NULL,
+    mode_reason         TEXT NOT NULL,
+    stor_ctl_mod        INTEGER NOT NULL,
+    out_w_rte           INTEGER NOT NULL,
+    in_w_rte            INTEGER NOT NULL,
+    rvrt_tms            INTEGER NOT NULL,
+    rate                REAL,
+    avg_peak_rate       REAL,
+    max_profitable_rate REAL,
+    shifted_load_wh     REAL,
+    cur_demand_wh       REAL,
+    bat_soc_pct         REAL,
+    bat_netto_wh        REAL,
+    saved_wh            REAL,
+    ac_grid_w           REAL,
+    pv_w                REAL,
+    pred_pv_w           REAL,
+    pred_cons_w         REAL,
+    avg15_grid_w        REAL,
+    demand_debt_wh      REAL
+);
+CREATE INDEX idx_dispatch_log_date ON dispatch_log(date);
+
 -- Erkannte Strompreis-Spitzenzeitfenster
 CREATE TABLE peak (
     id    INTEGER PRIMARY KEY,
@@ -317,6 +355,7 @@ minHourlyRate: -5             # Spotmarkt-Schwellenwert (ct/kWh), unter dem Zwan
 maxAverageRate: 150.0         # Oberes Sicherheits-Cap für den berechneten Fenster-Median-Strompreis
 maxEnergy: -3000              # Plausibilitäts-Untergrenze für historischen Hausverbrauch in Wh (als negativ geparst)
 maxGrid: 8000                 # Maximal erlaubter Netzimport in Watt während Netz-/Zwangsladung vor Umschaltung auf Hold-SoC (Standard: 8000, 0 = deaktiviert)
+maxDemand15m: 9000            # Maximaler 15-Minuten-Durchschnitts-Netzimport in Watt für ganztägige Spitzenlastkappung (Standard: 9000, 0 = deaktiviert)
 roundTripEff: 0.85            # AC-Wirkungsgrad von Batterie/Wechselrichter (0,50 bis 1,00, Standard: 0.85)
 batteryWear: 25.0             # Batterieverschleiß- / Zykluskosten-Untergrenze in EUR/MWh (25.0 = 2,5 ct/kWh, 0 = deaktiviert)
 cheapBand: 5.0                # Spotpreis-Band in EUR/MWh (5.0 = 0,5 ct/kWh) für Merit-Order-Stufenladung und -entladung
