@@ -974,9 +974,8 @@ static float compute_marginal_arbitrage_wh(
 
   /* Two-pointer match: cheapest valley vs. priciest uncovered peak */
   float total_req_wh = 0.0f;
+  float marginal_rate_cap = -FLT_MAX;
   size_t v_idx = 0;
-  bool included[HEMS_BUFFER_SIZE];
-  memset(included, 0, sizeof(included));
 
   while (v_idx < v_count && p_idx < p_count &&
          total_req_wh < (empty_wh - 0.5f)) {
@@ -993,22 +992,29 @@ static float compute_marginal_arbitrage_wh(
     }
 
     total_req_wh += matched;
+    marginal_rate_cap = max_prof_rate;
     valleys[v_idx].cap_wh -= matched;
     peaks[p_idx].need_wh -= matched;
-
-    if (!included[v_idx]) {
-      included[v_idx] = true;
-      out_charge_slots[(*out_slot_count)++] = valleys[v_idx].slot_idx;
-      if (valleys[v_idx].orig_order == 0) {
-        *out_cur_slot_profitable = true;
-      }
-    }
 
     if (valleys[v_idx].cap_wh <= 0.5f) {
       v_idx++;
     }
     if (peaks[p_idx].need_wh <= 0.5f) {
       p_idx++;
+    }
+  }
+
+  /* Pass all profitable valley slots to distribute_charge_by_cost() so it can
+   * flatten charge power across the full cheapBand instead of concentrating
+   * into a single hour. */
+  if (total_req_wh > 0.5f) {
+    for (size_t i = 0; i < v_count; i++) {
+      if (valleys[i].rate < marginal_rate_cap) {
+        out_charge_slots[(*out_slot_count)++] = valleys[i].slot_idx;
+        if (valleys[i].orig_order == 0) {
+          *out_cur_slot_profitable = true;
+        }
+      }
     }
   }
 
